@@ -282,6 +282,62 @@ TEST_CASE("Confirmed console device slots forward to a desktop device", "[graphi
     CHECK(stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", "device::CreateCommittedResource state 0x100000") ==
           1);
     REQUIRE(backBuffer != nullptr);
+
+    // heap slot 9 returns the handle in the return register; device slot 20 then creates a view there.
+    const auto* const heapVtable = *static_cast<Method* const*>(heap);
+    const uint64_t start = OpenEra::Kernel::FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(heapVtable[9])(
+        heap); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    CHECK(start != 0);
+    using CreateView = void STDMETHODCALLTYPE(void*, void*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    slot.operator()<CreateView>(20)(device, backBuffer, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = start});
+
+    // device slot 16: a root signature serialized by the desktop runtime, as a title's own blob would be.
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{.NumParameters = 0,
+                                             .pParameters = nullptr,
+                                             .NumStaticSamplers = 0,
+                                             .pStaticSamplers = nullptr,
+                                             .Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> serialized;
+    REQUIRE(SUCCEEDED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr)));
+    void* rootSignature = nullptr;
+    using CreateRoot = HRESULT STDMETHODCALLTYPE(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    REQUIRE(slot.operator()<CreateRoot>(16)(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                            __uuidof(ID3D12RootSignature), &rootSignature) == S_OK);
+    CHECK(slot.operator()<CreateRoot>(16)(device, 0, serialized->GetBufferPointer(), 4, __uuidof(ID3D12RootSignature),
+                                          &rootSignature) != S_OK); // A truncated blob is refused and recorded.
+    CHECK(stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", "device::CreateRootSignature 0x80070057") == 1);
+    REQUIRE(rootSignature == nullptr);
+    REQUIRE(slot.operator()<CreateRoot>(16)(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                            __uuidof(ID3D12RootSignature), &rootSignature) == S_OK);
+    CHECK(static_cast<IUnknown*>(rootSignature)->Release() == 0);
+
+    // resource slot 8: Map, on an upload buffer.
+    const D3D12_HEAP_PROPERTIES uploadHeap{.Type = D3D12_HEAP_TYPE_UPLOAD,
+                                           .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                           .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                           .CreationNodeMask = 0,
+                                           .VisibleNodeMask = 0};
+    const D3D12_RESOURCE_DESC uploadDesc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                                         .Alignment = 0,
+                                         .Width = 256,
+                                         .Height = 1,
+                                         .DepthOrArraySize = 1,
+                                         .MipLevels = 1,
+                                         .Format = DXGI_FORMAT_UNKNOWN,
+                                         .SampleDesc = {.Count = 1, .Quality = 0},
+                                         .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                         .Flags = D3D12_RESOURCE_FLAG_NONE};
+    void* upload = nullptr;
+    REQUIRE(slot.operator()<CreateResource>(27)(device, &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource),
+                                                &upload) == S_OK);
+    const auto* const uploadVtable = *static_cast<Method* const*>(upload);
+    void* mapped = nullptr;
+    CHECK(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT, const D3D12_RANGE*, void**)>(
+              uploadVtable[8])(upload, 0, nullptr, &mapped) ==
+          S_OK); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    CHECK(mapped != nullptr);
+    CHECK(static_cast<IUnknown*>(upload)->Release() == 0);
     CHECK(static_cast<IUnknown*>(backBuffer)->Release() == 0);
 
     // Every child is a stand-in that records its own unconfirmed slots, and releases its desktop object.

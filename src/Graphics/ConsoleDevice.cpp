@@ -72,12 +72,14 @@ enum class Kind : uint8_t
     Fence,
     Heap,
     Resource,
+    RootSignature,
+    PipelineState,
 };
 
-constexpr std::array kAllKinds = {Kind::Device, Kind::Queue, Kind::Allocator, Kind::List,
-                                  Kind::Fence,  Kind::Heap,  Kind::Resource};
-constexpr std::array<std::string_view, kAllKinds.size()> kKindNames = {"device", "queue", "allocator", "list",
-                                                                       "fence",  "heap",  "resource"};
+constexpr std::array kAllKinds = {Kind::Device, Kind::Queue,    Kind::Allocator,     Kind::List,         Kind::Fence,
+                                  Kind::Heap,   Kind::Resource, Kind::RootSignature, Kind::PipelineState};
+constexpr std::array<std::string_view, kAllKinds.size()> kKindNames = {
+    "device", "queue", "allocator", "list", "fence", "heap", "resource", "root-signature", "pipeline-state"};
 
 constexpr std::string_view NameOf(Kind kind) noexcept
 {
@@ -399,6 +401,101 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource(const StandIn* self, con
         });
 }
 
+// heap slot 9: GetCPUDescriptorHandleForHeapStart. Observed returning the handle in the return
+// register: a provisional 0x12340000 came back as the handles the title passed to the next
+// view-creation calls (0x12340000, then 0x12340020). The desktop C++ method returns it through
+// a hidden pointer instead, so this adapts the convention.
+[[gsl::suppress("f.6")]] uint64_t STDMETHODCALLTYPE HeapGetCpuStart(const StandIn* self) noexcept
+{
+    auto* const heap = InnerAs<ID3D12DescriptorHeap>(self);
+    return heap == nullptr ? 0 : heap->GetCPUDescriptorHandleForHeapStart().ptr;
+}
+
+// device slot 20: CreateRenderTargetView. Observed as (back buffer stand-in, null, handle), twice,
+// with handles one RTV increment apart: the desktop slot.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
+DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
+                             D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    if (auto* const device = InnerAs<ID3D12Device>(self))
+    {
+        device->CreateRenderTargetView(Unwrap<ID3D12Resource>(resource), desc, handle);
+    }
+}
+
+// device slot 18: CreateShaderResourceView. Observed as (texture stand-in, null, handle): the desktop slot.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
+DeviceCreateShaderResourceView(const StandIn* self, void* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                               D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    if (auto* const device = InnerAs<ID3D12Device>(self))
+    {
+        device->CreateShaderResourceView(Unwrap<ID3D12Resource>(resource), desc, handle);
+    }
+}
+
+// device slot 16: CreateRootSignature. Observed as (0, a blob starting "DXBC", its size, riid, out):
+// the desktop slot. The blob is the title's own compiled root signature.
+HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT nodeMask, const void* blob, SIZE_T size,
+                                                    REFIID riid, void** signature) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr)
+    {
+        Record("device::slot016", "no desktop device");
+        return E_NOTIMPL;
+    }
+    return CreateChild<ID3D12RootSignature>(
+        Kind::RootSignature, riid, signature, "device::CreateRootSignature",
+        [&](ComPtr<ID3D12RootSignature>& created)
+        {
+            const HRESULT result = device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created));
+            if (FAILED(result))
+            {
+                Record(std::format("device::CreateRootSignature {:#x}", std::bit_cast<uint32_t>(result)),
+                       "refused by the desktop device");
+            }
+            return result;
+        });
+}
+
+// device slot 10: CreateGraphicsPipelineState. Observed as (&description, riid, out), the
+// description starting like the desktop one: root signature, then the vertex and pixel shader
+// pointer/size pairs. The desktop description is used, with our root signature unwrapped.
+HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
+                                                            const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid,
+                                                            void** pipeline) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr || desc == nullptr)
+    {
+        Record("device::slot010", "no desktop device, or no description");
+        return E_NOTIMPL;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desktop = *desc;
+    desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
+    return CreateChild<ID3D12PipelineState>(
+        Kind::PipelineState, riid, pipeline, "device::CreateGraphicsPipelineState",
+        [&](ComPtr<ID3D12PipelineState>& created)
+        {
+            const HRESULT result = device->CreateGraphicsPipelineState(&desktop, IID_PPV_ARGS(&created));
+            if (FAILED(result))
+            {
+                Record(std::format("device::CreateGraphicsPipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                       "refused by the desktop device");
+            }
+            return result;
+        });
+}
+
+// resource slot 8: Map. Observed as (0, null, &out) on the upload buffers: the desktop slot.
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE ResourceMap(const StandIn* self, UINT subresource,
+                                                               const D3D12_RANGE* range, void** data) noexcept
+{
+    auto* const resource = InnerAs<ID3D12Resource>(self);
+    return resource == nullptr ? E_NOTIMPL : resource->Map(subresource, range, data);
+}
+
 template <typename Function>
 [[gsl::suppress("type.1")]] SlotFunction AsSlot(Function* function) noexcept
 {
@@ -413,8 +510,12 @@ Vtable MakeVtable(Kind kind) noexcept
     {
         table.at(8) = AsSlot(&DeviceCreateCommandQueue);
         table.at(9) = AsSlot(&DeviceCreateCommandAllocator);
+        table.at(10) = AsSlot(&DeviceCreateGraphicsPipelineState);
         table.at(14) = AsSlot(&DeviceCreateDescriptorHeap);
         table.at(15) = AsSlot(&DeviceGetDescriptorHandleIncrementSize);
+        table.at(16) = AsSlot(&DeviceCreateRootSignature);
+        table.at(18) = AsSlot(&DeviceCreateShaderResourceView);
+        table.at(20) = AsSlot(&DeviceCreateRenderTargetView);
         table.at(27) = AsSlot(&DeviceCreateCommittedResource);
         table.at(36) = AsSlot(&DeviceCreateFence);
         table.at(73) = AsSlot(&DeviceCreateCommandListConsole);
@@ -422,6 +523,14 @@ Vtable MakeVtable(Kind kind) noexcept
     else if (kind == Kind::List)
     {
         table.at(9) = AsSlot(&ListClose);
+    }
+    else if (kind == Kind::Heap)
+    {
+        table.at(9) = AsSlot(&HeapGetCpuStart);
+    }
+    else if (kind == Kind::Resource)
+    {
+        table.at(8) = AsSlot(&ResourceMap);
     }
     return table;
 }
