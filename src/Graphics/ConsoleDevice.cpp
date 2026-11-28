@@ -71,9 +71,13 @@ enum class Kind : uint8_t
     List,
     Fence,
     Heap,
+    Resource,
 };
 
-constexpr std::array<std::string_view, 6> kKindNames = {"device", "queue", "allocator", "list", "fence", "heap"};
+constexpr std::array kAllKinds = {Kind::Device, Kind::Queue, Kind::Allocator, Kind::List,
+                                  Kind::Fence,  Kind::Heap,  Kind::Resource};
+constexpr std::array<std::string_view, kAllKinds.size()> kKindNames = {"device", "queue", "allocator", "list",
+                                                                       "fence",  "heap",  "resource"};
 
 constexpr std::string_view NameOf(Kind kind) noexcept
 {
@@ -348,6 +352,53 @@ DeviceGetDescriptorHandleIncrementSize(const StandIn* self, D3D12_DESCRIPTOR_HEA
     return device == nullptr ? 0 : device->GetDescriptorHandleIncrementSize(type);
 }
 
+// device slot 27: CreateCommittedResource. Observed for the back buffers as (heap properties,
+// heap flags 0x8, a 2D texture description, initial state 0x100000, a clear value, then the
+// riid and out pointer on the stack): the desktop slot and argument order. 0x100000 isn't a
+// desktop state, so states the desktop doesn't have are recorded and created as COMMON (the
+// desktop PRESENT state); a display heap flag the desktop refuses is dropped and recorded.
+HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource(const StandIn* self, const D3D12_HEAP_PROPERTIES* heap,
+                                                        D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC* desc,
+                                                        D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
+                                                        REFIID riid, void** resource) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr)
+    {
+        Record("device::slot027", "no desktop device");
+        return E_NOTIMPL;
+    }
+    // The bit seen on console back buffers, which no desktop state uses.
+    constexpr uint32_t kConsoleDisplayState = 0x0010'0000;
+    auto desktopState = state;
+    if ((std::bit_cast<uint32_t>(state) & kConsoleDisplayState) != 0)
+    {
+        try
+        {
+            Record(std::format("device::CreateCommittedResource state {:#x}", std::bit_cast<uint32_t>(state)),
+                   "not a desktop state; created as COMMON");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+        desktopState = D3D12_RESOURCE_STATE_COMMON;
+    }
+    return CreateChild<ID3D12Resource>(
+        Kind::Resource, riid, resource, "device::CreateCommittedResource",
+        [&](ComPtr<ID3D12Resource>& created) noexcept
+        {
+            HRESULT result =
+                device->CreateCommittedResource(heap, flags, desc, desktopState, clear, IID_PPV_ARGS(&created));
+            if (FAILED(result) && (flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0)
+            {
+                Record("device::CreateCommittedResource ALLOW_DISPLAY", "refused by the desktop; dropped");
+                result = device->CreateCommittedResource(heap, flags & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, desc,
+                                                         desktopState, clear, IID_PPV_ARGS(&created));
+            }
+            return result;
+        });
+}
+
 template <typename Function>
 [[gsl::suppress("type.1")]] SlotFunction AsSlot(Function* function) noexcept
 {
@@ -364,6 +415,7 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(9) = AsSlot(&DeviceCreateCommandAllocator);
         table.at(14) = AsSlot(&DeviceCreateDescriptorHeap);
         table.at(15) = AsSlot(&DeviceGetDescriptorHandleIncrementSize);
+        table.at(27) = AsSlot(&DeviceCreateCommittedResource);
         table.at(36) = AsSlot(&DeviceCreateFence);
         table.at(73) = AsSlot(&DeviceCreateCommandListConsole);
     }
@@ -388,8 +440,7 @@ bool IsStandIn(const void* object) noexcept
         return false;
     }
     const auto* const vtable = *static_cast<const SlotFunction* const*>(object);
-    constexpr std::array kKinds = {Kind::Device, Kind::Queue, Kind::Allocator, Kind::List, Kind::Fence, Kind::Heap};
-    return std::ranges::any_of(kKinds, [vtable](Kind kind) noexcept { return vtable == VtableFor(kind); });
+    return std::ranges::any_of(kAllKinds, [vtable](Kind kind) noexcept { return vtable == VtableFor(kind); });
 }
 
 std::string Describe(uint64_t value)
@@ -413,9 +464,15 @@ std::string Describe(uint64_t value)
 
 const SlotFunction* VtableFor(Kind kind) noexcept
 {
-    static const std::array<Vtable, 6> kTables = {MakeVtable(Kind::Device),    MakeVtable(Kind::Queue),
-                                                  MakeVtable(Kind::Allocator), MakeVtable(Kind::List),
-                                                  MakeVtable(Kind::Fence),     MakeVtable(Kind::Heap)};
+    static const auto kTables = []
+    {
+        std::array<Vtable, kAllKinds.size()> tables{};
+        for (size_t index = 0; index < kAllKinds.size(); ++index)
+        {
+            tables.at(index) = MakeVtable(kAllKinds.at(index));
+        }
+        return tables;
+    }();
     return kTables.at(static_cast<size_t>(kind)).data();
 }
 

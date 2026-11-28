@@ -253,6 +253,37 @@ TEST_CASE("Confirmed console device slots forward to a desktop device", "[graphi
     CHECK(slot.operator()<UINT STDMETHODCALLTYPE(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(15)(
               device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV) > 0);
 
+    // A console back buffer: display heap flag and the console-only initial state 0x100000, which is
+    // recorded and created as COMMON.
+    const D3D12_HEAP_PROPERTIES heapProperties{.Type = D3D12_HEAP_TYPE_DEFAULT,
+                                               .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                               .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                               .CreationNodeMask = 0,
+                                               .VisibleNodeMask = 0};
+    const D3D12_RESOURCE_DESC bufferDesc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                         .Alignment = 0,
+                                         .Width = 64,
+                                         .Height = 64,
+                                         .DepthOrArraySize = 1,
+                                         .MipLevels = 1,
+                                         .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                                         .SampleDesc = {.Count = 1, .Quality = 0},
+                                         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                         .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    D3D12_CLEAR_VALUE clearValue{};
+    clearValue.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    void* backBuffer = nullptr;
+    using CreateResource =
+        HRESULT STDMETHODCALLTYPE(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                  D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    REQUIRE(slot.operator()<CreateResource>(27)(device, &heapProperties, D3D12_HEAP_FLAG_ALLOW_DISPLAY, &bufferDesc,
+                                                std::bit_cast<D3D12_RESOURCE_STATES>(0x0010'0000), &clearValue,
+                                                __uuidof(ID3D12Resource), &backBuffer) == S_OK);
+    CHECK(stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", "device::CreateCommittedResource state 0x100000") ==
+          1);
+    REQUIRE(backBuffer != nullptr);
+    CHECK(static_cast<IUnknown*>(backBuffer)->Release() == 0);
+
     // Every child is a stand-in that records its own unconfirmed slots, and releases its desktop object.
     for (void* child : {queue, allocator, list, fence, heap})
     {
