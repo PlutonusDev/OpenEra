@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -338,6 +339,54 @@ TEST_CASE("Confirmed console device slots forward to a desktop device", "[graphi
           S_OK); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     CHECK(mapped != nullptr);
     CHECK(static_cast<IUnknown*>(upload)->Release() == 0);
+
+    // A frame, in the order the title records it: allocator slot 8 and list slot 10 reset, list slot 26
+    // barriers (from and back to the console display state), slot 52 clear, slot 9 close; then queue
+    // slot 10 executes, slot 32 presents and slot 16 signals, and fence slots 9 and 8 wait for it.
+    const auto* const allocatorVtable = *static_cast<Method* const*>(allocator);
+    const auto* const queueVtable = *static_cast<Method* const*>(queue);
+    const auto* const fenceVtable = *static_cast<Method* const*>(fence);
+    const auto method = []<typename Function>(const Method* table,
+                                              size_t index) // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    { return OpenEra::Kernel::FromShimProc<Function>(table[index]); };
+    CHECK(method.operator()<HRESULT STDMETHODCALLTYPE(void*)>(allocatorVtable, 8)(allocator) == S_OK);
+    CHECK(method.operator()<HRESULT STDMETHODCALLTYPE(void*, void*, void*)>(listVtable, 10)(list, allocator, nullptr) ==
+          S_OK);
+    constexpr auto kConsoleDisplay = std::bit_cast<D3D12_RESOURCE_STATES>(0x0010'0000);
+    const auto barrier = [backBuffer](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        D3D12_RESOURCE_BARRIER result{};
+        result.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        result.Transition.pResource = static_cast<ID3D12Resource*>(backBuffer);
+        result.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        result.Transition.StateBefore = before;
+        result.Transition.StateAfter = after;
+        return result;
+    };
+    using Barrier = void STDMETHODCALLTYPE(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    const D3D12_RESOURCE_BARRIER toTarget = barrier(kConsoleDisplay, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    method.operator()<Barrier>(listVtable, 26)(list, 1, &toTarget);
+    const std::array<FLOAT, 4> black = {0.0F, 0.0F, 0.0F, 1.0F};
+    method
+        .operator()<void STDMETHODCALLTYPE(void*, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT*, UINT, const D3D12_RECT*)>(
+            listVtable, 52)(list, D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = start}, black.data(), 0, nullptr);
+    const D3D12_RESOURCE_BARRIER toDisplay = barrier(D3D12_RESOURCE_STATE_RENDER_TARGET, kConsoleDisplay);
+    method.operator()<Barrier>(listVtable, 26)(list, 1, &toDisplay);
+    REQUIRE(method.operator()<HRESULT STDMETHODCALLTYPE(void*)>(listVtable, 9)(list) == S_OK);
+    const std::array<void*, 1> lists = {list};
+    method.operator()<void STDMETHODCALLTYPE(void*, UINT, void* const*)>(queueVtable, 10)(queue, 1, lists.data());
+    // There's no window in a test, so the present is recorded and skipped.
+    using Present = HRESULT STDMETHODCALLTYPE(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    CHECK(method.operator()<Present>(queueVtable, 32)(queue, 1, 0, 0, 0, 1) == S_OK);
+    CHECK(stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", "queue::present") == 1);
+    REQUIRE(method.operator()<HRESULT STDMETHODCALLTYPE(void*, void*, UINT64)>(queueVtable, 16)(queue, fence, 1) ==
+            S_OK);
+    const std::unique_ptr<void, decltype(&CloseHandle)> done{CreateEventW(nullptr, FALSE, FALSE, nullptr),
+                                                             &CloseHandle};
+    REQUIRE(method.operator()<HRESULT STDMETHODCALLTYPE(void*, UINT64, HANDLE)>(fenceVtable, 9)(fence, 1, done.get()) ==
+            S_OK);
+    CHECK(WaitForSingleObject(done.get(), 5'000) == WAIT_OBJECT_0);
+    CHECK(method.operator()<UINT64 STDMETHODCALLTYPE(void*)>(fenceVtable, 8)(fence) == 1);
     CHECK(static_cast<IUnknown*>(backBuffer)->Release() == 0);
 
     // Every child is a stand-in that records its own unconfirmed slots, and releases its desktop object.
