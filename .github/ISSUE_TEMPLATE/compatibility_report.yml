@@ -48,9 +48,29 @@ body:
       description: Windows version, CPU, GPU and driver.
     validations:
       required: true
+  - type: markdown
+    attributes:
+      value: |
+        ### Getting a log file
+
+        OpenEra writes its log to a file when you pass `--log-file`:
+
+        ```
+        openera run <title folder> --log-file openera.log
+        ```
+
+        That saves `openera.log` in the folder you ran it from. Let the title run as far as it gets, then close it, so OpenEra can add the unimplemented-call summary at the end.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log file
+      description: Attach the `openera.log` you saved with `--log-file`. Drag it into this box, or click the bar under the box to choose it.
+      placeholder: Drop openera.log here.
+    validations:
+      required: true
   - type: textarea
     id: logs
     attributes:
       label: Logs
-      description: OpenEra log output, including any unimplemented stub summary.
+      description: Optionally, paste the most relevant part here, such as the unimplemented-call summary at the end of the log.
       render: text
