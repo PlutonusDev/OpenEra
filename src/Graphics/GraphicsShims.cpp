@@ -10,6 +10,8 @@
 
 #include "Graphics/ConsoleDevice.h"
 #include "Graphics/DxgiFactory.h"
+#include "Graphics/UnifiedMemory.h"
+#include "Kernel/MemoryShims.h"
 #include "Kernel/ShimGuard.h"
 #include "Kernel/ShimModule.h"
 
@@ -93,6 +95,11 @@ HRESULT CreateWrappedFactory(std::string_view name, REFIID riid, void** factory,
 
 bool RegisterGraphicsShims(Kernel::ShimRegistry& shims, Kernel::StubRegistry* stubs)
 {
+    Kernel::SetGraphicsMemory(
+        {.Allocate = [](void* address, uint64_t size, uint64_t alignment, uint64_t limit, bool writeCombined) noexcept
+         { return UnifiedMemory::Instance().Allocate(address, size, alignment, limit, writeCombined); },
+         .Free = [](void* address, uint64_t size, uint32_t freeType, int& result) noexcept
+         { return UnifiedMemory::Instance().Free(address, size, freeType, result); }});
     Kernel::ShimModule dxgi("dxgi.dll", Kernel::StubKind::Win32Import);
     const bool dxgiExported = dxgi.Export("CreateDXGIFactory", Kernel::ToShimProc(&CreateDXGIFactoryShim)) &&
                               dxgi.Export("CreateDXGIFactory1", Kernel::ToShimProc(&CreateDXGIFactory1Shim)) &&

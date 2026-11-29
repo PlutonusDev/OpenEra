@@ -6,7 +6,11 @@ add_library(OpenEraGraphics STATIC
     GraphicsShims.h
     GraphicsShims.cpp
     ConsoleDevice.h
-    ConsoleDevice.cpp)
+    ConsoleDevice.cpp
+    GpuAddressMap.h
+    GpuAddressMap.cpp
+    UnifiedMemory.h
+    UnifiedMemory.cpp)
 add_library(OpenEra::Graphics ALIAS OpenEraGraphics)
 
 target_link_libraries(OpenEraGraphics

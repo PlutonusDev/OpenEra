@@ -1,0 +1,378 @@
+// Console unified memory on a desktop GPU: the address map, the console memory flags, and memory the
+// CPU and GPU share, on the software adapter so it runs anywhere.
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <span>
+
+#include <Windows.h>
+#include <catch2/catch_test_macros.hpp>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include "Core/Logger.h"
+#include "Graphics/GpuAddressMap.h"
+#include "Graphics/GraphicsShims.h"
+#include "Graphics/UnifiedMemory.h"
+#include "Kernel/MemoryShims.h"
+#include "Kernel/ShimModule.h"
+#include "Kernel/StubRegistry.h"
+#include "Loader/ModuleManager.h"
+
+using Microsoft::WRL::ComPtr;
+using OpenEra::Graphics::GpuAddressMap;
+using OpenEra::Graphics::MemoryPool;
+using OpenEra::Graphics::UnifiedMemory;
+
+namespace
+{
+constexpr uint64_t k64K = 0x1'0000;
+constexpr uint64_t k2M = 0x20'0000;
+
+ComPtr<ID3D12Device> WarpDevice()
+{
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+    {
+        return nullptr;
+    }
+    return device;
+}
+
+D3D12_RESOURCE_DESC Buffer(uint64_t width)
+{
+    return {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+            .Alignment = 0,
+            .Width = width,
+            .Height = 1,
+            .DepthOrArraySize = 1,
+            .MipLevels = 1,
+            .Format = DXGI_FORMAT_UNKNOWN,
+            .SampleDesc = {.Count = 1, .Quality = 0},
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            .Flags = D3D12_RESOURCE_FLAG_NONE};
+}
+
+ComPtr<ID3D12Resource> Committed(ID3D12Device& device, D3D12_HEAP_TYPE type, uint64_t width,
+                                 D3D12_RESOURCE_STATES state)
+{
+    const D3D12_HEAP_PROPERTIES heap{.Type = type,
+                                     .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                     .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                     .CreationNodeMask = 0,
+                                     .VisibleNodeMask = 0};
+    const auto desc = Buffer(width);
+    ComPtr<ID3D12Resource> resource;
+    REQUIRE(SUCCEEDED(
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&resource))));
+    return resource;
+}
+
+// Records one copy, runs it and waits for it.
+class Copier
+{
+public:
+    explicit Copier(ID3D12Device& device)
+        : m_device(&device)
+    {
+        const D3D12_COMMAND_QUEUE_DESC desc{};
+        REQUIRE(SUCCEEDED(device.CreateCommandQueue(&desc, IID_PPV_ARGS(&m_queue))));
+        REQUIRE(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_allocator))));
+        REQUIRE(SUCCEEDED(device.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence))));
+    }
+
+    void Copy(ID3D12Resource& destination, uint64_t destinationOffset, ID3D12Resource& source, uint64_t sourceOffset,
+              uint64_t bytes)
+    {
+        ComPtr<ID3D12GraphicsCommandList> list;
+        REQUIRE(SUCCEEDED(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_allocator.Get(), nullptr,
+                                                      IID_PPV_ARGS(&list))));
+        list->CopyBufferRegion(&destination, destinationOffset, &source, sourceOffset, bytes);
+        REQUIRE(SUCCEEDED(list->Close()));
+        const std::array<ID3D12CommandList*, 1> lists = {list.Get()};
+        m_queue->ExecuteCommandLists(1, lists.data());
+        REQUIRE(SUCCEEDED(m_queue->Signal(m_fence.Get(), ++m_value)));
+        REQUIRE(SUCCEEDED(m_fence->SetEventOnCompletion(m_value, nullptr)));
+        REQUIRE(SUCCEEDED(m_allocator->Reset()));
+    }
+
+private:
+    ID3D12Device* m_device;
+    ComPtr<ID3D12CommandQueue> m_queue;
+    ComPtr<ID3D12CommandAllocator> m_allocator;
+    ComPtr<ID3D12Fence> m_fence;
+    uint64_t m_value = 0;
+};
+} // namespace
+
+TEST_CASE("The GPU address map translates whole pages and refuses overlaps", "[graphics][memory]")
+{
+    GpuAddressMap map;
+    constexpr uint64_t kTitle = 0x10'0000'0000;
+    constexpr uint64_t kDesktop = 0x8000'0000;
+    CHECK_FALSE(map.Translate(kTitle).has_value());
+    REQUIRE(map.Map(kTitle, 3 * k64K, kDesktop));
+    CHECK(map.Translate(kTitle) == kDesktop);
+    CHECK(map.Translate(kTitle + (2 * k64K) + 0x1234) == kDesktop + (2 * k64K) + 0x1234);
+    CHECK_FALSE(map.Translate(kTitle + (3 * k64K)).has_value());
+    CHECK_FALSE(map.Translate(kTitle - 1).has_value());
+
+    // Overlapping, unaligned, empty and kernel-mode ranges are refused.
+    CHECK_FALSE(map.Map(kTitle + (2 * k64K), k64K, 0x9000'0000));
+    CHECK_FALSE(map.Map(kTitle - k64K, 2 * k64K, 0x9000'0000));
+    CHECK_FALSE(map.Map(kTitle + (5 * k64K) + 0x100, k64K, 0x9000'0000));
+    CHECK_FALSE(map.Map(kTitle + (5 * k64K), 0, 0x9000'0000));
+    CHECK_FALSE(map.Map(uint64_t{1} << 47, k64K, 0x9000'0000));
+    CHECK_FALSE(map.Translate(~uint64_t{0}).has_value());
+
+    // A range just after it is fine, across a 4 GiB leaf boundary too.
+    constexpr uint64_t kAcross = 0x11'0000'0000 - k64K;
+    REQUIRE(map.Map(kAcross, 2 * k64K, 0xA000'0000));
+    CHECK(map.Translate(kAcross + k64K + 8) == 0xA000'0000 + k64K + 8);
+    CHECK(map.Find(kTitle + 5)->Desktop == kDesktop);
+    CHECK(map.RangeCount() == 2);
+
+    CHECK(map.Unmap(kTitle) == 3 * k64K);
+    CHECK(map.Unmap(kTitle) == 0);
+    CHECK_FALSE(map.Translate(kTitle + 0x10).has_value());
+    CHECK_FALSE(map.Find(kTitle).has_value());
+    CHECK(map.Translate(kAcross) == 0xA000'0000);
+}
+
+TEST_CASE("Console memory flags give page sizes, GPU access and address limits", "[memory]")
+{
+    using OpenEra::Kernel::AddressLimit;
+    using OpenEra::Kernel::SanitizeVirtualAllocFlags;
+    const auto onion64K = SanitizeVirtualAllocFlags(0x2040'3000, 0x2'2004);
+    CHECK(onion64K.AllocationType == (MEM_COMMIT | MEM_RESERVE));
+    CHECK(onion64K.Alignment == k64K);
+    CHECK(onion64K.Protection == PAGE_READWRITE);
+    CHECK(onion64K.GpuVisible);
+    CHECK_FALSE(onion64K.WriteCombined);
+    CHECK(onion64K.UnknownProtection == 0);
+
+    const auto garlic2M = SanitizeVirtualAllocFlags(0x2000'3000, 0x2404);
+    CHECK(garlic2M.AllocationType == (MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES));
+    CHECK(garlic2M.Alignment == k2M);
+    CHECK(garlic2M.GpuVisible);
+    CHECK(garlic2M.WriteCombined);
+
+    CHECK(SanitizeVirtualAllocFlags(MEM_COMMIT, 0x1004).GpuVisible);   // GPU read-only
+    CHECK(SanitizeVirtualAllocFlags(MEM_COMMIT, 0x5'0404).GpuVisible); // GPU execute, uncached
+    CHECK_FALSE(SanitizeVirtualAllocFlags(MEM_COMMIT, PAGE_READWRITE).GpuVisible);
+
+    CHECK(AddressLimit(0x1) == 0);
+    CHECK(AddressLimit(0x3) == 0);
+    CHECK(AddressLimit(0x7) == uint64_t{1} << 32);
+    CHECK(AddressLimit(0x7001) == uint64_t{1} << 40);
+}
+
+TEST_CASE("XMemVirtualAlloc keeps console page sizes and address limits", "[memory]")
+{
+    OpenEra::Kernel::ShimRegistry shims;
+    REQUIRE(OpenEra::Loader::RegisterLoaderShims(shims));
+    const auto resolved = shims.Resolve("xmem.dll", "XMemVirtualAlloc");
+    REQUIRE(resolved.has_value());
+    auto* const allocate =
+        OpenEra::Kernel::FromShimProc<LPVOID WINAPI(LPVOID, SIZE_T, DWORD, ULONG64, DWORD)>(resolved->Export->Proc);
+
+    void* const cpu2M = allocate(nullptr, k2M, 0x2000'3000, 0x1, PAGE_READWRITE);
+    REQUIRE(cpu2M != nullptr);
+    CHECK(std::bit_cast<uint64_t>(cpu2M) % k2M == 0);
+    std::memset(cpu2M, 0x5A, k2M);
+    CHECK(VirtualFree(cpu2M, 0, MEM_RELEASE));
+
+    void* const below40 = allocate(nullptr, k64K, 0x2040'3000, 0x7001, PAGE_READWRITE);
+    REQUIRE(below40 != nullptr);
+    CHECK(std::bit_cast<uint64_t>(below40) + k64K <= uint64_t{1} << 40);
+    CHECK(VirtualFree(below40, 0, MEM_RELEASE));
+}
+
+TEST_CASE("Unified memory is shared by the CPU and the GPU", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    Copier copier(*device.Get());
+
+    auto* const block = static_cast<uint8_t*>(memory.Allocate(nullptr, 4 * k64K, k64K, 0, false));
+    REQUIRE(block != nullptr);
+    const auto title = std::bit_cast<uint64_t>(block);
+    CHECK(title % k64K == 0);
+    CHECK(memory.PoolOf(block + k64K).has_value());
+    CHECK(memory.Translate(title + 0x10).has_value());
+    const std::span bytes(block, 4 * k64K);
+    CHECK(std::ranges::all_of(bytes, [](uint8_t value) { return value == 0; }));
+
+    // The title's placed buffer is the same memory: the GPU sees what the CPU wrote, and the other way.
+    ComPtr<ID3D12Resource> placed;
+    uint64_t offset = 0;
+    REQUIRE(SUCCEEDED(
+        memory.CreatePlacedResource(title, Buffer(k64K), D3D12_RESOURCE_STATE_COMMON, nullptr, placed, offset)));
+    CHECK(*memory.Translate(title + 0x20) == placed->GetGPUVirtualAddress() + offset + 0x20);
+    std::memset(block, 0xC3, 0x100);
+    const auto readback = Committed(*device.Get(), D3D12_HEAP_TYPE_READBACK, 0x100, D3D12_RESOURCE_STATE_COPY_DEST);
+    copier.Copy(*readback.Get(), 0, *placed.Get(), offset, 0x100);
+    void* seen = nullptr;
+    REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &seen)));
+    CHECK(std::ranges::all_of(std::span(static_cast<const uint8_t*>(seen), 0x100),
+                              [](uint8_t value) { return value == 0xC3; }));
+    readback->Unmap(0, nullptr);
+
+    const auto upload = Committed(*device.Get(), D3D12_HEAP_TYPE_UPLOAD, 0x100, D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* filled = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &filled)));
+    std::memset(filled, 0x3C, 0x100);
+    upload->Unmap(0, nullptr);
+    copier.Copy(*placed.Get(), offset + 0x100, *upload.Get(), 0, 0x100);
+    CHECK(std::ranges::all_of(bytes.subspan(0x100, 0x100), [](uint8_t value) { return value == 0x3C; }));
+
+    // A buffer that isn't 64 KiB-aligned is a view into the backing buffer, at the same GPU address.
+    ComPtr<ID3D12Resource> view;
+    uint64_t viewOffset = 0;
+    REQUIRE(SUCCEEDED(memory.CreatePlacedResource(title + k64K + 0x100, Buffer(0x100), D3D12_RESOURCE_STATE_COMMON,
+                                                  nullptr, view, viewOffset)));
+    CHECK(viewOffset != 0);
+    CHECK(view->GetGPUVirtualAddress() + viewOffset == *memory.Translate(title + k64K + 0x100));
+    CHECK(FAILED(memory.CreatePlacedResource(title + (4 * k64K), Buffer(0x100), D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                             view, viewOffset)));
+
+    // VirtualFree: a size or an inner address is refused, decommitting keeps the pages, releasing frees.
+    int result = TRUE;
+    CHECK(memory.Free(block, k64K, MEM_RELEASE, result));
+    CHECK(result == FALSE);
+    CHECK(memory.Free(block + k64K, 0, MEM_RELEASE, result));
+    CHECK(result == FALSE);
+    CHECK(memory.Free(block, k64K, MEM_DECOMMIT, result));
+    CHECK(result == TRUE);
+    CHECK(bytes.front() == 0xC3);
+    placed.Reset();
+    view.Reset();
+    CHECK(memory.Free(block, 0, MEM_RELEASE, result));
+    CHECK(result == TRUE);
+    CHECK_FALSE(memory.PoolOf(block).has_value());
+    CHECK_FALSE(memory.Translate(title).has_value());
+    int ignored = 0;
+    CHECK_FALSE(memory.Free(block, 0, MEM_RELEASE, ignored));
+
+    // A 2 MiB-aligned, write-combined block keeps its alignment.
+    void* const aligned = memory.Allocate(nullptr, k2M, k2M, 0, true);
+    REQUIRE(aligned != nullptr);
+    CHECK(std::bit_cast<uint64_t>(aligned) % k2M == 0);
+    CHECK(memory.Free(aligned, 0, MEM_RELEASE, result));
+    CHECK(memory.Stats().Allocations == 0);
+}
+
+TEST_CASE("Unified memory below an address limit is the title's own pages", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    constexpr uint64_t kLimit = uint64_t{1} << 32;
+    void* const low = memory.Allocate(nullptr, k64K, k64K, kLimit, false);
+    REQUIRE(low != nullptr);
+    CHECK(std::bit_cast<uint64_t>(low) + k64K <= kLimit);
+    REQUIRE(memory.PoolOf(low) == MemoryPool::System);
+    CHECK(memory.Stats().SystemBytes == k64K);
+
+    // Pages a title resource still uses outlive the title's VirtualFree, until that resource goes.
+    ComPtr<ID3D12Resource> placed;
+    uint64_t offset = 0;
+    if (FAILED(memory.CreatePlacedResource(std::bit_cast<uint64_t>(low), Buffer(k64K), D3D12_RESOURCE_STATE_COMMON,
+                                           nullptr, placed, offset)))
+    {
+        int result = 0;
+        CHECK(memory.Free(low, 0, MEM_RELEASE, result));
+        SKIP("this adapter can't open the title's pages as a heap");
+    }
+    int result = 0;
+    CHECK(memory.Free(low, 0, MEM_RELEASE, result));
+    CHECK(result == TRUE);
+    CHECK(memory.Stats().Retired == 1);
+    placed.Reset();
+    void* const next = memory.Allocate(nullptr, k64K, k64K, 0, false);
+    CHECK(memory.Stats().Retired == 0);
+    CHECK(memory.Free(next, 0, MEM_RELEASE, result));
+}
+
+TEST_CASE("Desktop resources get GPU addresses in the title's address space", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    const auto buffer = Committed(*device.Get(), D3D12_HEAP_TYPE_DEFAULT, 0x100, D3D12_RESOURCE_STATE_COMMON);
+    const uint64_t desktop = buffer->GetGPUVirtualAddress();
+    const uint64_t title = memory.Expose(desktop, 0x100);
+    REQUIRE(title != 0);
+    CHECK(title % k64K == 0);
+    CHECK(memory.Translate(title + 0x40) == desktop + 0x40);
+    MEMORY_BASIC_INFORMATION info{};
+    REQUIRE(VirtualQuery(std::bit_cast<void*>(title), &info, sizeof(info)) == sizeof(info));
+    CHECK(info.State == MEM_RESERVE); // Address space only.
+    int result = 0;
+    CHECK_FALSE(memory.Free(std::bit_cast<void*>(title), 0, MEM_RELEASE, result));
+    memory.Unexpose(title);
+    CHECK_FALSE(memory.Translate(title).has_value());
+}
+
+TEST_CASE("Console placed resources live at their GPU address", "[graphics][console][memory]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    OpenEra::Kernel::ShimRegistry shims;
+    REQUIRE(OpenEra::Graphics::RegisterGraphicsShims(shims, &stubs));
+    const auto resolved = shims.Resolve("d3d12_xs.dll", "D3D12XboxCreateDevice");
+    REQUIRE(resolved.has_value());
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(OpenEra::Kernel::FromShimProc<CreateConsoleDevice>(resolved->Export->Proc)(
+                nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    if (UnifiedMemory::Instance().Device() == nullptr)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    auto* const block = static_cast<uint8_t*>(UnifiedMemory::Instance().Allocate(nullptr, k64K, k64K, 0, false));
+    REQUIRE(block != nullptr);
+    const auto title = std::bit_cast<uint64_t>(block);
+
+    using Method = void (*)();
+    const auto* const vtable = *static_cast<Method* const*>(device);
+    using CreatePlaced = HRESULT STDMETHODCALLTYPE(void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC*,
+                                                   D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    const auto desc = Buffer(k64K);
+    void* resource = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(OpenEra::Kernel::FromShimProc<CreatePlaced>(
+                vtable[44])( // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                device, title, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
+                &resource) == S_OK);
+    const auto* const resourceVtable = *static_cast<Method* const*>(resource);
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    CHECK(OpenEra::Kernel::FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(resourceVtable[11])(resource) == title);
+    void* mapped = nullptr;
+    CHECK(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT, const D3D12_RANGE*, void**)>(
+              resourceVtable[8])(resource, 0, nullptr, &mapped) == S_OK);
+    CHECK(mapped == block);
+    CHECK(OpenEra::Kernel::FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(resourceVtable[2])(resource) == 0);
+    CHECK(OpenEra::Kernel::FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(vtable[2])(device) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    int result = 0;
+    CHECK(UnifiedMemory::Instance().Free(block, 0, MEM_RELEASE, result));
+}

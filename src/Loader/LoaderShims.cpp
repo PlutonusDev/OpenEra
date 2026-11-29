@@ -398,8 +398,12 @@ bool RegisterLoaderShims(Kernel::ShimRegistry& shims)
     Kernel::ShimModule vcruntime("vcruntime140.dll", Kernel::StubKind::Win32Import);
     const bool vcruntimeExported = vcruntime.Export("_CxxThrowException", Kernel::ToShimProc(&CxxThrowExceptionShim));
 
-    return exported && ntdllExported && vcruntimeExported && runtimeExported && shims.Register(std::move(kernel)) &&
-           shims.Register(std::move(ntdll)) && shims.Register(std::move(vcruntime)) &&
-           shims.Register(std::move(ucrtbase)) && shims.Register(std::move(msvcp));
+    Kernel::ShimModule xmem("xmem.dll", Kernel::StubKind::Win32Import);
+    const bool xmemExported = Kernel::AddXMemExports(xmem);
+
+    return exported && ntdllExported && vcruntimeExported && runtimeExported && xmemExported &&
+           shims.Register(std::move(kernel)) && shims.Register(std::move(ntdll)) &&
+           shims.Register(std::move(vcruntime)) && shims.Register(std::move(ucrtbase)) &&
+           shims.Register(std::move(msvcp)) && shims.Register(std::move(xmem));
 }
 } // namespace OpenEra::Loader
