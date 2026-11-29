@@ -273,7 +273,7 @@ TEST_CASE("Unified memory is shared by the CPU and the GPU", "[graphics][memory]
     CHECK(memory.Stats().Allocations == 0);
 }
 
-TEST_CASE("Unified memory below an address limit is the title's own pages", "[graphics][memory]")
+TEST_CASE("Small unified memory blocks share arenas, and freed memory comes back zeroed", "[graphics][memory]")
 {
     const auto device = WarpDevice();
     if (!device)
@@ -282,31 +282,91 @@ TEST_CASE("Unified memory below an address limit is the title's own pages", "[gr
     }
     UnifiedMemory memory;
     REQUIRE(memory.AttachDevice(*device.Get()));
+
+    // Sixteen 64 KiB blocks: one arena, every block GPU-visible at its own address.
+    std::array<uint8_t*, 16> blocks{};
+    for (auto& block : blocks)
+    {
+        block = static_cast<uint8_t*>(memory.Allocate(nullptr, k64K, k64K, 0, false));
+        REQUIRE(block != nullptr);
+        REQUIRE(memory.Translate(std::bit_cast<uint64_t>(block) + 8).has_value());
+        std::memset(block, 0xA7, k64K);
+    }
+    CHECK(memory.Stats().Arenas == 1);
+    CHECK(memory.Stats().Allocations == blocks.size());
+    CHECK(memory.Stats().SystemBytes == blocks.size() * k64K);
+
+    // Freed blocks go back to the arena; a block reusing that memory starts zeroed.
+    int result = 0;
+    for (auto* const block : blocks)
+    {
+        CHECK(memory.Free(block, 0, MEM_RELEASE, result));
+    }
+    CHECK(memory.Stats().Allocations == 0);
+    CHECK(memory.Stats().Arenas == 1); // Kept as a spare.
+    auto* const reused = static_cast<uint8_t*>(memory.Allocate(nullptr, 4 * k64K, k64K, 0, false));
+    REQUIRE(reused != nullptr);
+    CHECK(std::ranges::all_of(std::span(reused, 4 * k64K), [](uint8_t value) { return value == 0; }));
+    CHECK(memory.Stats().Arenas == 1);
+    CHECK(memory.Free(reused, 0, MEM_RELEASE, result));
+
+    // A block larger than an arena gets one of its own. Freed, it's the larger empty arena, so it's the
+    // one kept, and the next blocks are carved out of it.
+    void* const large = memory.Allocate(nullptr, UnifiedMemory::kArenaBytes + k64K, k64K, 0, false);
+    REQUIRE(large != nullptr);
+    CHECK(memory.Stats().Arenas == 2);
+    CHECK(memory.Free(large, 0, MEM_RELEASE, result));
+    CHECK(memory.Stats().Arenas == 1);
+    CHECK(memory.Stats().ArenaBytes > UnifiedMemory::kArenaBytes);
+    void* const again = memory.Allocate(nullptr, UnifiedMemory::kArenaBytes, k2M, 0, false);
+    REQUIRE(again != nullptr);
+    CHECK(memory.Stats().Arenas == 1);
+    CHECK(memory.Free(again, 0, MEM_RELEASE, result));
+}
+
+TEST_CASE("Unified memory honours address limits, fixed addresses and alignment", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    int result = 0;
+
     constexpr uint64_t kLimit = uint64_t{1} << 32;
-    void* const low = memory.Allocate(nullptr, k64K, k64K, kLimit, false);
+    auto* const low = static_cast<uint8_t*>(memory.Allocate(nullptr, k64K, k64K, kLimit, false));
     REQUIRE(low != nullptr);
     CHECK(std::bit_cast<uint64_t>(low) + k64K <= kLimit);
-    REQUIRE(memory.PoolOf(low) == MemoryPool::System);
-    CHECK(memory.Stats().SystemBytes == k64K);
+    CHECK(memory.PoolOf(low) == MemoryPool::System);
 
-    // Pages a title resource still uses outlive the title's VirtualFree, until that resource goes.
+    // The GPU sees the block below the limit, placed resources included.
     ComPtr<ID3D12Resource> placed;
     uint64_t offset = 0;
-    if (FAILED(memory.CreatePlacedResource(std::bit_cast<uint64_t>(low), Buffer(k64K), D3D12_RESOURCE_STATE_COMMON,
-                                           nullptr, placed, offset)))
-    {
-        int result = 0;
-        CHECK(memory.Free(low, 0, MEM_RELEASE, result));
-        SKIP("this adapter can't open the title's pages as a heap");
-    }
-    int result = 0;
-    CHECK(memory.Free(low, 0, MEM_RELEASE, result));
-    CHECK(result == TRUE);
-    CHECK(memory.Stats().Retired == 1);
+    REQUIRE(SUCCEEDED(memory.CreatePlacedResource(std::bit_cast<uint64_t>(low), Buffer(k64K),
+                                                  D3D12_RESOURCE_STATE_COMMON, nullptr, placed, offset)));
+    CHECK(*memory.Translate(std::bit_cast<uint64_t>(low) + 0x40) == placed->GetGPUVirtualAddress() + offset + 0x40);
     placed.Reset();
-    void* const next = memory.Allocate(nullptr, k64K, k64K, 0, false);
-    CHECK(memory.Stats().Retired == 0);
-    CHECK(memory.Free(next, 0, MEM_RELEASE, result));
+
+    // A fixed address: one that was free a moment ago.
+    void* const freeRange = VirtualAlloc(nullptr, 2 * k64K, MEM_RESERVE, PAGE_NOACCESS);
+    REQUIRE(freeRange != nullptr);
+    const auto at = std::bit_cast<uint64_t>(freeRange);
+    REQUIRE(VirtualFree(freeRange, 0, MEM_RELEASE));
+    void* const fixed = memory.Allocate(std::bit_cast<void*>(at), 2 * k64K, k64K, 0, false);
+    CHECK(std::bit_cast<uint64_t>(fixed) == at);
+    // The same address again is taken.
+    CHECK(memory.Allocate(std::bit_cast<void*>(at), k64K, k64K, 0, false) == nullptr);
+
+    void* const aligned = memory.Allocate(nullptr, k64K, k2M, kLimit, false);
+    REQUIRE(aligned != nullptr);
+    CHECK(std::bit_cast<uint64_t>(aligned) % k2M == 0);
+
+    CHECK(memory.Free(low, 0, MEM_RELEASE, result));
+    CHECK(memory.Free(fixed, 0, MEM_RELEASE, result));
+    CHECK(memory.Free(aligned, 0, MEM_RELEASE, result));
+    CHECK(memory.Stats().Allocations == 0);
 }
 
 TEST_CASE("Desktop resources get GPU addresses in the title's address space", "[graphics][memory]")

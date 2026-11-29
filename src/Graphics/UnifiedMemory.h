@@ -12,6 +12,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "Core/RangeAllocator.h"
 #include "Graphics/GpuAddressMap.h"
 
 namespace OpenEra::Graphics
@@ -32,13 +33,22 @@ enum class MemoryPool : uint8_t
 // same addresses to the GPU. This allocates such memory so both sides address it, and translates the
 // title's addresses to desktop GPU addresses (GpuAddressMap) for the command lists.
 //
-// Memory comes from D3D12 heaps the CPU maps, so the CPU pointer the title gets and the GPU's buffer
-// over the heap are the same pages, and D3D12 frees them only once no resource uses them. A title
-// asking for a fixed address gets its own pages opened as a heap instead.
+// Blocks are carved out of arenas, so an allocation costs a range-allocator step rather than a new
+// D3D12 heap. Blocks larger than an arena shares get one of their own.
+// - Mapped arenas are D3D12 heaps the CPU maps, and a block is part of the mapping: CPU-cached heaps
+//   for system memory, GPU upload heaps for video memory.
+// - Section arenas are pagefile sections, each opened once as a D3D12 heap. A block is a CPU view of
+//   part of a section, placed wherever the title needs it (a fixed address or an address limit), and
+//   the kernel keeps the pages alive for as long as the GPU heap exists. They're also used before
+//   there's a device, and for system memory on GPUs without CPU-cached heaps.
 class UnifiedMemory
 {
 public:
     using DeviceFactory = Microsoft::WRL::ComPtr<ID3D12Device> (*)() noexcept;
+
+    // Each shared arena's size, and the largest block that's carved out of one.
+    static constexpr uint64_t kArenaBytes = uint64_t{64} << 20;
+    static constexpr uint64_t kLargestShared = uint64_t{16} << 20;
 
     // The process-wide instance, as console graphics memory is. Never destroyed.
     [[nodiscard]] static UnifiedMemory& Instance() noexcept;
@@ -85,59 +95,52 @@ public:
 
     struct Statistics
     {
-        uint64_t SystemBytes = 0;
+        uint64_t SystemBytes = 0; // In blocks the title holds.
         uint64_t VideoBytes = 0;
         uint64_t Allocations = 0;
-        // Fixed-address memory freed by the title but still used by its resources.
-        uint64_t Retired = 0;
+        uint64_t Arenas = 0;
+        uint64_t ArenaBytes = 0; // Reserved by arenas, used or not.
     };
     [[nodiscard]] Statistics Stats() const;
     [[nodiscard]] std::optional<MemoryPool> PoolOf(const void* address) const;
 
 private:
-    struct Segment
+    struct Arena;
+    struct Block
     {
         uint64_t Title = 0;
         uint64_t Size = 0;
-        MemoryPool Pool = MemoryPool::System;
-        // Reserved address space standing for a desktop resource (Expose).
-        bool Exposed = false;
-        // The title's own pages, opened as a heap: freed with VirtualFree once the heap is unused.
-        bool Opened = false;
-        // Size of each backing buffer but the last.
-        uint64_t Piece = 0;
-        // Where Title starts in the heap and its first backing buffer (a mapping aligned up).
-        uint64_t Skew = 0;
-        Microsoft::WRL::ComPtr<ID3D12Heap> Heap;
-        // Buffers over the whole heap.
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> Backing;
-        // Opened segments: how many desktop resources still use the title's pages (Lease).
-        std::shared_ptr<std::atomic<uint32_t>> Users;
+        Arena* Home = nullptr; // Null for an exposed range.
+        uint64_t Offset = 0;   // Where the block starts in its arena.
     };
 
     ID3D12Device* DeviceLocked();
-    void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool, bool slack);
-    void* AllocateOpened(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
-    bool Back(Segment& segment, D3D12_RESOURCE_FLAGS flags);
-    bool MapBacking(const Segment& segment);
-    void UnmapBacking(const Segment& segment);
-    void Release(Segment segment);
-    void SweepRetired();
+    void* AllocateViewed(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
+    void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool);
+    Arena* NewSectionArena(uint64_t size, bool dedicated);
+    Arena* NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated);
+    bool OpenSection(Arena& arena);
+    bool Back(Arena& arena, D3D12_RESOURCE_FLAGS flags);
+    bool MapBlock(const Block& block);
+    void UnmapBlock(const Block& block);
+    static void ZeroReused(Arena& arena, uint64_t offset, uint64_t size, void* cpu) noexcept;
+    void Release(Block block);
+    void DestroyArena(Arena* arena);
     [[nodiscard]] bool VideoFits(uint64_t size) const;
-    [[nodiscard]] const Segment* FindLocked(uint64_t title) const;
+    [[nodiscard]] const Block* FindLocked(uint64_t title) const;
 
     GpuAddressMap m_map;
     mutable std::mutex m_mutex;
-    std::map<uint64_t, Segment> m_segments;
-    std::vector<Segment> m_retired;
+    std::map<uint64_t, Block> m_blocks;
+    std::vector<std::unique_ptr<Arena>> m_arenas;
     std::atomic<DeviceFactory> m_factory{nullptr};
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;
     Microsoft::WRL::ComPtr<IDXGIAdapter3> m_adapter;
-    uint64_t m_maxBuffer = uint64_t{1} << 32;
+    uint64_t m_maxBuffer = uint64_t{1} << 36;
     bool m_configured = false;
     bool m_videoPool = false;
+    // Sections can be opened as heaps here, and CPU-cached heaps can be made.
+    bool m_sections = true;
     bool m_cachedHeaps = true;
-    std::atomic<uint64_t> m_systemBytes{0};
-    std::atomic<uint64_t> m_videoBytes{0};
 };
 } // namespace OpenEra::Graphics
