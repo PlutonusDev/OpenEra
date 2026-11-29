@@ -11,6 +11,8 @@ add_library(OpenEraKernel STATIC
     FileShims.cpp
     MemoryShims.h
     MemoryShims.cpp
+    PhysicalMemory.h
+    PhysicalMemory.cpp
     DebugOutputShims.h
     DebugOutputShims.cpp
     ThreadShims.h
