@@ -16,9 +16,12 @@
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include "Core/Logger.h"
 #include "Kernel/Async.h"
 #include "Kernel/GameRuntimeShims.h"
+#include "Kernel/Recording.h"
 #include "Kernel/ShimModule.h"
+#include "Kernel/StubRegistry.h"
 #include "Kernel/TaskQueue.h"
 
 using namespace OpenEra::Kernel;
@@ -552,4 +555,152 @@ TEST_CASE("Title ids and device families parse from MicrosoftGame.config", "[gdk
     CHECK(DeviceForFamily("XboxOne") == DeviceType::XboxOne);
     CHECK(DeviceForFamily("PC") == DeviceType::Pc);
     CHECK(DeviceForFamily("Toaster") == DeviceType::Unknown);
+}
+
+TEST_CASE("The runtime's look-up entry points hand out recording interfaces", "[gdk][runtime]")
+{
+    OpenEra::Core::Logger log;
+    StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGameRuntimeShims(shims, &stubs));
+    const auto shim = [&shims]<typename Function>(std::string_view name, Function* /*type*/)
+    {
+        const auto resolved = shims.Resolve("xgameruntime.dll", name);
+        REQUIRE(resolved.has_value());
+        return FromShimProc<Function>(resolved->Export->Proc);
+    };
+    auto* const initialize =
+        shim("InitializeApiImplEx2", static_cast<int32_t (*)(uint64_t, uint64_t, uint32_t, void*)>(nullptr));
+    auto* const query = shim("QueryApiImpl", static_cast<int32_t (*)(const GUID*, const GUID*, void**)>(nullptr));
+
+    // Called with two version-like values and flags before the title's first runtime call.
+    CHECK(initialize(0x6336'0000'2712, 0x65F4'0000'25BD, 2, nullptr) == kOk);
+    CHECK(stubs.GetHitCount(StubKind::GameCoreApi, "xgameruntime.dll", "InitializeApiImplEx2") == 1);
+
+    // One interface per (API, interface) pair, the same one each time it's asked for.
+    const GUID kApi = std::bit_cast<GUID>(MakeGuid(0x0123'4567, 0x89AB, 0xCDEF, {0, 1, 2, 3, 4, 5, 6, 7}));
+    const GUID kOther = std::bit_cast<GUID>(MakeGuid(0x7654'3210, 0xBA98, 0xFEDC, {7, 6, 5, 4, 3, 2, 1, 0}));
+    void* first = nullptr;
+    void* again = nullptr;
+    void* other = nullptr;
+    REQUIRE(query(&kApi, &kApi, &first) == kOk);
+    REQUIRE(query(&kApi, &kApi, &again) == kOk);
+    REQUIRE(query(&kApi, &kOther, &other) == kOk);
+    CHECK(first != nullptr);
+    CHECK(first == again);
+    CHECK(other != first);
+    CHECK(query(&kApi, &kApi, nullptr) != kOk);
+
+    // Unmapped slots record their arguments and report E_NOTIMPL.
+    using Slot = int32_t (*)(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    const auto* const vtable = *static_cast<Slot* const*>(first);
+    CHECK(vtable[5](first, 1, 2, 3, 4, 5) ==
+          std::bit_cast<int32_t>(0x8000'4001U)); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    CHECK(stubs.GetHitCount(StubKind::GameCoreApi, "xgameruntime.dll",
+                            "api {01234567-89AB-CDEF-0001-020304050607}::slot005") == 1);
+}
+
+TEST_CASE("Mapped runtime interface slots reach OpenEra's implementations", "[gdk][runtime]")
+{
+    ShimRegistry shims;
+    REQUIRE(RegisterGameRuntimeShims(shims));
+    const auto resolved = shims.Resolve("xgameruntime.dll", "QueryApiImpl");
+    REQUIRE(resolved.has_value());
+    auto* const query = FromShimProc<int32_t(const GUID*, const GUID*, void**)>(resolved->Export->Proc);
+    const auto open = [query](const GUID& api, const GUID& id)
+    {
+        void* object = nullptr;
+        REQUIRE(query(&api, &id, &object) == kOk);
+        return object;
+    };
+    // The interface method at a slot, called the way the title calls it.
+    const auto method = []<typename Function>(void* object, size_t slot)
+    {
+        using Method = void (*)();
+        const auto* const vtable = *static_cast<Method* const*>(object);
+        return reinterpret_cast<Function*>(
+            vtable
+                [slot]); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    };
+
+    const GUID kCore =
+        std::bit_cast<GUID>(MakeGuid(0x073B'7DCB, 0x1FCF, 0x4030, {0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28}));
+    void* const core = open(kCore, kCore);
+
+    // XTaskQueueCreate (12), XTaskQueueSubmitCallback (18), XTaskQueueDispatch (16),
+    // XTaskQueueTerminate (22) and XTaskQueueCloseHandle (17).
+    TaskQueueHandle queue = nullptr;
+    REQUIRE(method.operator()<int32_t(void*, Mode, Mode, TaskQueueHandle*)>(core, 12)(core, Mode::Manual, Mode::Manual,
+                                                                                      &queue) == kOk);
+    std::atomic<int> ran{0};
+    const auto count = [](void* context, bool /*canceled*/) { static_cast<std::atomic<int>*>(context)->fetch_add(1); };
+    REQUIRE(method.operator()<int32_t(void*, TaskQueueHandle, Port, void*, TaskQueueCallback*)>(core, 18)(
+                core, queue, Port::Work, &ran, count) == kOk);
+    CHECK(method.operator()<bool(void*, TaskQueueHandle, Port, uint32_t)>(core, 16)(core, queue, Port::Work, 0));
+    CHECK(ran.load() == 1);
+    REQUIRE(method.operator()<int32_t(void*, TaskQueueHandle, bool, void*, TaskQueueTerminatedCallback*)>(core, 22)(
+                core, queue, true, nullptr, nullptr) == kOk);
+    method.operator()<void(void*, TaskQueueHandle)>(core, 17)(core, queue);
+
+    // XThreadIsTimeSensitive (30) and XThreadSetTimeSensitive (27): per thread, off at first.
+    CHECK_FALSE(method.operator()<bool(void*)>(core, 30)(core));
+    CHECK(method.operator()<int32_t(void*, bool)>(core, 27)(core, true) == kOk);
+    CHECK(method.operator()<bool(void*)>(core, 30)(core));
+    std::thread([&] { CHECK_FALSE(method.operator()<bool(void*)>(core, 30)(core)); }).join();
+    CHECK(method.operator()<int32_t(void*, bool)>(core, 27)(core, false) == kOk);
+
+    // XSystemGetAnalyticsInfo (3): fills the caller's structure and returns it.
+    const GUID kSystem =
+        std::bit_cast<GUID>(MakeGuid(0xB884'675D, 0xB738, 0x4A9C, {0x81, 0x5D, 0x9A, 0x9A, 0x1E, 0x0C, 0x6C, 0x9B}));
+    void* const system = open(kSystem, kSystem);
+    struct Analytics
+    {
+        std::array<uint16_t, 4> OsVersion;
+        std::array<uint16_t, 4> HostingOsVersion;
+        std::array<char, 64> Family;
+        std::array<char, 64> Form;
+    } analytics{};
+    SetGameRuntimeTitle({.TitleId = std::nullopt, .Device = DeviceType::XboxScarlettAnaconda});
+    CHECK(method.operator()<Analytics*(void*, Analytics*)>(system, 3)(system, &analytics) == &analytics);
+    CHECK(analytics.OsVersion.at(0) >= 10);
+    CHECK(std::string(analytics.Family.data()) == "Windows.Xbox");
+    CHECK(std::string(analytics.Form.data()) == "Xbox Series X");
+    SetGameRuntimeTitle({});
+
+    // XSystemGetConsoleId (3) and XSystemGetXboxLiveSandboxId (4).
+    const GUID kSystemIds =
+        std::bit_cast<GUID>(MakeGuid(0xE349'BD1A, 0xFC20, 0x4E40, {0xB9, 0x9C, 0x41, 0x78, 0xCC, 0x6B, 0x40, 0x9F}));
+    const GUID kSystemIdsInterface =
+        std::bit_cast<GUID>(MakeGuid(0x1861'CF2E, 0xE18B, 0x4834, {0xA9, 0xF5, 0xB4, 0xA4, 0xE6, 0xEF, 0xB4, 0xCF}));
+    void* const ids = open(kSystemIds, kSystemIdsInterface);
+    std::array<char, 64> text{};
+    size_t used = 0;
+    using GetText = int32_t(void*, size_t, char*, size_t*);
+    REQUIRE(method.operator()<GetText>(ids, 3)(ids, 39, text.data(), &used) == kOk);
+    CHECK(used == 39);
+    REQUIRE(method.operator()<GetText>(ids, 4)(ids, 16, text.data(), &used) == kOk);
+    CHECK(std::string(text.data()) == "RETAIL");
+
+    // XGameGetXboxTitleId (3): not found while the title has none.
+    const GUID kGame =
+        std::bit_cast<GUID>(MakeGuid(0x973A'344E, 0x24BF, 0x4D0F, {0x84, 0x57, 0x56, 0xC5, 0x34, 0x89, 0x2B, 0x29}));
+    const GUID kGameInterface =
+        std::bit_cast<GUID>(MakeGuid(0x2549'F142, 0x6419, 0x4A06, {0x97, 0xB5, 0x93, 0x1A, 0xAB, 0x7C, 0x2F, 0x34}));
+    void* const game = open(kGame, kGameInterface);
+    uint32_t titleId = 0;
+    CHECK(method.operator()<int32_t(void*, uint32_t*)>(game, 3)(game, &titleId) ==
+          std::bit_cast<int32_t>(0x8007'0490U));
+
+    // XPackageGetUserLocale (11): a locale name such as "en-US".
+    const GUID kPackage =
+        std::bit_cast<GUID>(MakeGuid(0xAF40'6016, 0xE850, 0x4AA8, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E}));
+    const GUID kPackageInterface =
+        std::bit_cast<GUID>(MakeGuid(0x0B9D'556E, 0xAB70, 0x43F4, {0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40}));
+    void* const package = open(kPackage, kPackageInterface);
+    std::array<char, 85> locale{};
+    REQUIRE(method.operator()<int32_t(void*, size_t, char*)>(package, 11)(package, locale.size(), locale.data()) ==
+            kOk);
+    CHECK(std::string(locale.data()).size() >= 2);
+    CHECK(method.operator()<int32_t(void*, size_t, char*)>(package, 11)(package, 1, locale.data()) ==
+          std::bit_cast<int32_t>(0x8007'007AU));
 }

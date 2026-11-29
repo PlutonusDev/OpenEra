@@ -43,9 +43,9 @@ Ask before writing the code: in the issue, or on Discord. If you can't point to 
 
 ### Observing undocumented console interfaces
 
-Some console interfaces have no public documentation. The console Direct3D 12.x device is one (#27). OpenEra learns their shape only from how titles call them at run time:
+Some console interfaces have no public documentation. The console Direct3D 12.x device is one (#27). The interface GDK titles use to reach the Gaming Runtime is another (#101): titles look up `QueryApiImpl` in `xgameruntime.dll` and call the documented `X*` functions through the objects it returns. OpenEra learns their shape only from how titles call them at run time:
 
-1. **Record.** OpenEra hands the title a *recording stand-in* object instead of an implementation. Every vtable slot records `object::slotNNN` in the unimplemented-call summary and fails cleanly. `QueryInterface` records the interface IDs asked for. See `src/Graphics/ConsoleDevice.cpp`.
+1. **Record.** OpenEra hands the title a *recording stand-in* object instead of an implementation. Every vtable slot records `object::slotNNN` in the unimplemented-call summary and fails cleanly. `QueryInterface` records the interface IDs asked for. See `src/Graphics/ConsoleDevice.cpp` and `src/Kernel/RuntimeInterfaces.cpp`.
 2. **Match.** Run a test application whose source you wrote yourself, so you know which method it calls at each step. Match the recorded slots to those calls.
 3. **Implement.** Only then make a slot do something, for example by forwarding it to the desktop interface's method, and say in the pull request which observation each mapping comes from.
 
