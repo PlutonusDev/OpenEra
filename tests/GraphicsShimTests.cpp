@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -252,6 +253,141 @@ TEST_CASE("Confirmed console device slots forward to a desktop device", "[graphi
                 device, &heapDesc, __uuidof(ID3D12DescriptorHeap), &heap) == S_OK);
     CHECK(slot.operator()<UINT STDMETHODCALLTYPE(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(15)(
               device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV) > 0);
+
+    // A console back buffer: display heap flag and the console-only initial state 0x100000, which is
+    // recorded and created as COMMON.
+    const D3D12_HEAP_PROPERTIES heapProperties{.Type = D3D12_HEAP_TYPE_DEFAULT,
+                                               .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                               .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                               .CreationNodeMask = 0,
+                                               .VisibleNodeMask = 0};
+    const D3D12_RESOURCE_DESC bufferDesc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                         .Alignment = 0,
+                                         .Width = 64,
+                                         .Height = 64,
+                                         .DepthOrArraySize = 1,
+                                         .MipLevels = 1,
+                                         .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                                         .SampleDesc = {.Count = 1, .Quality = 0},
+                                         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                         .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    D3D12_CLEAR_VALUE clearValue{};
+    clearValue.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    void* backBuffer = nullptr;
+    using CreateResource =
+        HRESULT STDMETHODCALLTYPE(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                  D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    REQUIRE(slot.operator()<CreateResource>(27)(device, &heapProperties, D3D12_HEAP_FLAG_ALLOW_DISPLAY, &bufferDesc,
+                                                std::bit_cast<D3D12_RESOURCE_STATES>(0x0010'0000), &clearValue,
+                                                __uuidof(ID3D12Resource), &backBuffer) == S_OK);
+    CHECK(stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", "device::CreateCommittedResource state 0x100000") ==
+          1);
+    REQUIRE(backBuffer != nullptr);
+
+    // heap slot 9 returns the handle in the return register; device slot 20 then creates a view there.
+    const auto* const heapVtable = *static_cast<Method* const*>(heap);
+    const uint64_t start = OpenEra::Kernel::FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(heapVtable[9])(
+        heap); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    CHECK(start != 0);
+    using CreateView = void STDMETHODCALLTYPE(void*, void*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    slot.operator()<CreateView>(20)(device, backBuffer, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = start});
+
+    // device slot 16: a root signature serialized by the desktop runtime, as a title's own blob would be.
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{.NumParameters = 0,
+                                             .pParameters = nullptr,
+                                             .NumStaticSamplers = 0,
+                                             .pStaticSamplers = nullptr,
+                                             .Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> serialized;
+    REQUIRE(SUCCEEDED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr)));
+    void* rootSignature = nullptr;
+    using CreateRoot = HRESULT STDMETHODCALLTYPE(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    REQUIRE(slot.operator()<CreateRoot>(16)(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                            __uuidof(ID3D12RootSignature), &rootSignature) == S_OK);
+    CHECK(slot.operator()<CreateRoot>(16)(device, 0, serialized->GetBufferPointer(), 4, __uuidof(ID3D12RootSignature),
+                                          &rootSignature) != S_OK); // A truncated blob is refused and recorded.
+    CHECK(stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", "device::CreateRootSignature 0x80070057") == 1);
+    REQUIRE(rootSignature == nullptr);
+    REQUIRE(slot.operator()<CreateRoot>(16)(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                            __uuidof(ID3D12RootSignature), &rootSignature) == S_OK);
+    CHECK(static_cast<IUnknown*>(rootSignature)->Release() == 0);
+
+    // resource slot 8: Map, on an upload buffer.
+    const D3D12_HEAP_PROPERTIES uploadHeap{.Type = D3D12_HEAP_TYPE_UPLOAD,
+                                           .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                           .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                           .CreationNodeMask = 0,
+                                           .VisibleNodeMask = 0};
+    const D3D12_RESOURCE_DESC uploadDesc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                                         .Alignment = 0,
+                                         .Width = 256,
+                                         .Height = 1,
+                                         .DepthOrArraySize = 1,
+                                         .MipLevels = 1,
+                                         .Format = DXGI_FORMAT_UNKNOWN,
+                                         .SampleDesc = {.Count = 1, .Quality = 0},
+                                         .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                         .Flags = D3D12_RESOURCE_FLAG_NONE};
+    void* upload = nullptr;
+    REQUIRE(slot.operator()<CreateResource>(27)(device, &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource),
+                                                &upload) == S_OK);
+    const auto* const uploadVtable = *static_cast<Method* const*>(upload);
+    void* mapped = nullptr;
+    CHECK(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT, const D3D12_RANGE*, void**)>(
+              uploadVtable[8])(upload, 0, nullptr, &mapped) ==
+          S_OK); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    CHECK(mapped != nullptr);
+    CHECK(static_cast<IUnknown*>(upload)->Release() == 0);
+
+    // A frame, in the order the title records it: allocator slot 8 and list slot 10 reset, list slot 26
+    // barriers (from and back to the console display state), slot 52 clear, slot 9 close; then queue
+    // slot 10 executes, slot 32 presents and slot 16 signals, and fence slots 9 and 8 wait for it.
+    const auto* const allocatorVtable = *static_cast<Method* const*>(allocator);
+    const auto* const queueVtable = *static_cast<Method* const*>(queue);
+    const auto* const fenceVtable = *static_cast<Method* const*>(fence);
+    const auto method = []<typename Function>(const Method* table,
+                                              size_t index) // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    { return OpenEra::Kernel::FromShimProc<Function>(table[index]); };
+    CHECK(method.operator()<HRESULT STDMETHODCALLTYPE(void*)>(allocatorVtable, 8)(allocator) == S_OK);
+    CHECK(method.operator()<HRESULT STDMETHODCALLTYPE(void*, void*, void*)>(listVtable, 10)(list, allocator, nullptr) ==
+          S_OK);
+    constexpr auto kConsoleDisplay = std::bit_cast<D3D12_RESOURCE_STATES>(0x0010'0000);
+    const auto barrier = [backBuffer](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        D3D12_RESOURCE_BARRIER result{};
+        result.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        result.Transition.pResource = static_cast<ID3D12Resource*>(backBuffer);
+        result.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        result.Transition.StateBefore = before;
+        result.Transition.StateAfter = after;
+        return result;
+    };
+    using Barrier = void STDMETHODCALLTYPE(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    const D3D12_RESOURCE_BARRIER toTarget = barrier(kConsoleDisplay, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    method.operator()<Barrier>(listVtable, 26)(list, 1, &toTarget);
+    const std::array<FLOAT, 4> black = {0.0F, 0.0F, 0.0F, 1.0F};
+    method
+        .operator()<void STDMETHODCALLTYPE(void*, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT*, UINT, const D3D12_RECT*)>(
+            listVtable, 52)(list, D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = start}, black.data(), 0, nullptr);
+    const D3D12_RESOURCE_BARRIER toDisplay = barrier(D3D12_RESOURCE_STATE_RENDER_TARGET, kConsoleDisplay);
+    method.operator()<Barrier>(listVtable, 26)(list, 1, &toDisplay);
+    REQUIRE(method.operator()<HRESULT STDMETHODCALLTYPE(void*)>(listVtable, 9)(list) == S_OK);
+    const std::array<void*, 1> lists = {list};
+    method.operator()<void STDMETHODCALLTYPE(void*, UINT, void* const*)>(queueVtable, 10)(queue, 1, lists.data());
+    // There's no window in a test, so the present is recorded and skipped.
+    using Present = HRESULT STDMETHODCALLTYPE(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    CHECK(method.operator()<Present>(queueVtable, 32)(queue, 1, 0, 0, 0, 1) == S_OK);
+    CHECK(stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", "queue::present") == 1);
+    REQUIRE(method.operator()<HRESULT STDMETHODCALLTYPE(void*, void*, UINT64)>(queueVtable, 16)(queue, fence, 1) ==
+            S_OK);
+    const std::unique_ptr<void, decltype(&CloseHandle)> done{CreateEventW(nullptr, FALSE, FALSE, nullptr),
+                                                             &CloseHandle};
+    REQUIRE(method.operator()<HRESULT STDMETHODCALLTYPE(void*, UINT64, HANDLE)>(fenceVtable, 9)(fence, 1, done.get()) ==
+            S_OK);
+    CHECK(WaitForSingleObject(done.get(), 5'000) == WAIT_OBJECT_0);
+    CHECK(method.operator()<UINT64 STDMETHODCALLTYPE(void*)>(fenceVtable, 8)(fence) == 1);
+    CHECK(static_cast<IUnknown*>(backBuffer)->Release() == 0);
 
     // Every child is a stand-in that records its own unconfirmed slots, and releases its desktop object.
     for (void* child : {queue, allocator, list, fence, heap})

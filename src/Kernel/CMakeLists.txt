@@ -28,7 +28,11 @@ add_library(OpenEraKernel STATIC
     Async.h
     Async.cpp
     GameRuntimeShims.h
-    GameRuntimeShims.cpp)
+    GameRuntimeShims.cpp
+    Recording.h
+    Recording.cpp
+    RuntimeInterfaces.h
+    RuntimeInterfaces.cpp)
 add_library(OpenEra::Kernel ALIAS OpenEraKernel)
 
 target_link_libraries(OpenEraKernel

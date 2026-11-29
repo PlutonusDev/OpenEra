@@ -332,7 +332,7 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
     auto session = std::make_unique<TitleSession>(logger);
     if (!Loader::RegisterLoaderShims(session->Shims) ||
         !Graphics::RegisterGraphicsShims(session->Shims, &session->Stubs) ||
-        !Kernel::RegisterGameRuntimeShims(session->Shims))
+        !Kernel::RegisterGameRuntimeShims(session->Shims, &session->Stubs))
     {
         result.Error = LaunchError::LoadFailed;
         return result;
