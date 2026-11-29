@@ -26,11 +26,9 @@ FileSink::FileSink(const std::filesystem::path& path, FileMode mode)
 
 void FileSink::Write(const LogRecord& record)
 {
+    // Flushed per line, so a crash or a killed process loses nothing already logged.
     m_stream << FormatLogLine(record) << '\n';
-    if (record.Level >= LogLevel::Warn)
-    {
-        m_stream.flush();
-    }
+    m_stream.flush();
 }
 
 void Logger::SetMinimumLevel(LogLevel level) noexcept
