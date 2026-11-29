@@ -18,10 +18,21 @@
         {
           "name": "d3d12_xs",
           "functions": {
-            "D3D12XboxCreateDevice": "missing"
+            "D3D12XboxCreateDevice": "partial"
           },
           "sources": {
-            "D3D12XboxCreateDevice": ["#104"]
+            "D3D12XboxCreateDevice": ["#104", "#147"]
+          }
+        },
+        {
+          "name": "xg_xs",
+          "functions": {
+            "XGComputeOptimalSwizzleMode": "missing",
+            "XGCreateTexture2DComputer": "missing"
+          },
+          "sources": {
+            "XGComputeOptimalSwizzleMode": ["#147"],
+            "XGCreateTexture2DComputer": ["#147"]
           }
         }
       ]
@@ -41,13 +52,13 @@
             "XMemCreateWin32Heap": "missing"
           },
           "sources": {
-            "XMemAlloc": ["#104"],
-            "XMemMakeTag": ["#104"],
-            "XMemVirtualAlloc": ["#104"],
-            "XMemGetPhysicalMemoryLayout": ["#104"],
-            "XMemAllocatePhysicalPages": ["#104"],
-            "XMemGetWorkingSetStatistics": ["#104"],
-            "XMemCreateWin32Heap": ["#104"]
+            "XMemAlloc": ["#104", "#147"],
+            "XMemMakeTag": ["#104", "#147"],
+            "XMemVirtualAlloc": ["#104", "#147"],
+            "XMemGetPhysicalMemoryLayout": ["#104", "#147"],
+            "XMemAllocatePhysicalPages": ["#104", "#147"],
+            "XMemGetWorkingSetStatistics": ["#104", "#147"],
+            "XMemCreateWin32Heap": ["#104", "#147"]
           }
         }
       ]
@@ -66,7 +77,7 @@
             "ApuIsVirtualAddressValid": "missing"
           },
           "sources": {
-            "ApuCreateHeap": ["#104"],
+            "ApuCreateHeap": ["#104", "#147"],
             "ApuHeapGetState": ["#104"],
             "ApuAlloc": ["#104"],
             "ApuMapVirtualAddress": ["#104"],
@@ -85,7 +96,7 @@
             "DStorageGetFactory": "missing"
           },
           "sources": {
-            "DStorageGetFactory": ["#104"]
+            "DStorageGetFactory": ["#104", "#147"]
           }
         }
       ]
@@ -99,7 +110,21 @@
             "XFrontPanelIsSupported": "missing"
           },
           "sources": {
-            "XFrontPanelIsSupported": ["#104"]
+            "XFrontPanelIsSupported": ["#104", "#147"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Diagnostics",
+      "modules": [
+        {
+          "name": "PIXEvt",
+          "functions": {
+            "PIXReportCounter": "missing"
+          },
+          "sources": {
+            "PIXReportCounter": ["#147"]
           }
         }
       ]

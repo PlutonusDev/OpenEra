@@ -18,7 +18,8 @@
             "XPackageGetCurrentProcessPackageIdentifier": "missing",
             "XPackageGetUserLocale": "implemented",
             "XLaunchUri": "missing",
-            "XPackageEnumeratePackages": "missing"
+            "XPackageEnumeratePackages": "missing",
+            "XPersistentLocalStorageGetPathSize": "missing"
           }
         },
         {
