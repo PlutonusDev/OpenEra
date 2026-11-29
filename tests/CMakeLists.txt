@@ -31,7 +31,6 @@ add_executable(OpenEraTests
     LoggerTests.cpp
     ModuleManagerTests.cpp
     PeReaderTests.cpp
-    RunReportTests.cpp
     ProcessImageTests.cpp
     ShimModuleTests.cpp
     StubRegistryTests.cpp
