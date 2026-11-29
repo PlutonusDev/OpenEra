@@ -3,6 +3,8 @@ add_library(OpenEraGraphics STATIC
     AdapterSelection.cpp
     DxgiFactory.h
     DxgiFactory.cpp
+    Gfx10Rgba8Layout.h
+    Gfx10Rgba8Layout.cpp
     GraphicsShims.h
     GraphicsShims.cpp
     ConsoleDevice.h
