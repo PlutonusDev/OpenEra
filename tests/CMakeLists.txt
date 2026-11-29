@@ -39,6 +39,7 @@ add_executable(OpenEraTests
     TimeSyncTests.cpp
     TitleFileSystemTests.cpp
     TitleLauncherTests.cpp
+    UnifiedMemoryTests.cpp
     XmlTests.cpp
     XvdReaderTests.cpp)
 
