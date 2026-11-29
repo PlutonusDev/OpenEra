@@ -51,6 +51,12 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs
-      description: OpenEra log output, including any unimplemented stub summary.
+      label: Report summary
+      description: |
+        Every run keeps a report in %LOCALAPPDATA%\OpenEra\Titles\<identity>\Reports\<time>\ (OpenEra prints the folder). Paste summary.txt from it here. It's kept even if the title crashes or you close OpenEra early.
       render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Full log
+      description: Drag openera.log from the same report folder into this box to attach it.

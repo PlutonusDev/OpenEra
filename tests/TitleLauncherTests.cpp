@@ -86,7 +86,9 @@ LaunchOptions OptionsFor(const TitleFolder& folder)
             .TlsSlot = OPENERA_TLS_SLOT,
             .WorkDirectory = std::filesystem::temp_directory_path() / "OpenEraTests",
             .OverlayDirectory = folder.Overlay(),
-            .Arguments = {}};
+            .Arguments = {},
+            .ReportDirectory = {},
+            .OpenEraVersion = {}};
 }
 } // namespace
 

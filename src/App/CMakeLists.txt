@@ -1,6 +1,8 @@
 add_library(OpenEraApp STATIC
     LogWindow.h
     LogWindow.cpp
+    RunReport.h
+    RunReport.cpp
     Settings.h
     Settings.cpp
     TitleLauncher.h

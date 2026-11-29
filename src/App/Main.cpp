@@ -16,6 +16,7 @@
 #include <Windows.h>
 
 #include "App/LogWindow.h"
+#include "App/RunReport.h"
 #include "App/Settings.h"
 #include "App/TitleLauncher.h"
 #include "Core/Config.h"
@@ -213,6 +214,7 @@ struct LoadedSettings
     std::vector<ConfigIssue> Issues;
     std::filesystem::path UserFile;
     std::optional<std::filesystem::path> TitleFile;
+    std::optional<std::string> Identity; // The title's, when the config could be read.
 };
 
 // Defaults, the user's file, the title's file, then the command line.
@@ -229,6 +231,7 @@ LoadedSettings LoadSettings(Config& config, const CommandLine& line)
         if (title.Config)
         {
             loaded.TitleFile = OpenEra::App::TitleDataDirectory(title.Config->IdentityName) / "openera.toml";
+            loaded.Identity = title.Config->IdentityName;
             Append(loaded.Issues, config.LoadFile(*loaded.TitleFile));
         }
     }
@@ -330,9 +333,11 @@ struct RunOutcome
     bool LeftRunning = false; // Title threads still running: end without tearing down.
 };
 
-RunOutcome Run(const CommandLine& line, const Config& config, Logger& logger)
+RunOutcome Run(const CommandLine& line, const Config& config, const std::filesystem::path& reportFolder, Logger& logger)
 {
     OpenEra::App::LaunchOptions options;
+    options.ReportDirectory = reportFolder;
+    options.OpenEraVersion = kVersion;
     options.Folder = *line.Folder;
     options.ExecutableId = config.GetString(Setting::kExecutable);
     options.Start = line.Start;
@@ -418,6 +423,23 @@ int wmain(int argc, wchar_t** argv)
             logger.AddSink(window);
             DetachOwnConsole();
         }
+        // Every run keeps a report: the whole log, and a summary kept current as the title runs.
+        std::filesystem::path reportFolder;
+        if (line->Command == "run" && loaded.Identity)
+        {
+            try
+            {
+                reportFolder = OpenEra::App::CreateReportFolder(OpenEra::App::TitleDataDirectory(*loaded.Identity));
+                logger.AddSink(std::make_shared<OpenEra::Core::FileSink>(reportFolder / "openera.log",
+                                                                         OpenEra::Core::FileMode::Truncate));
+                logger.Info("Report: openera {}, writing to {}", kVersion, reportFolder.string());
+            }
+            catch (const std::exception& exception)
+            {
+                logger.Warn("Report: couldn't create a report folder ({})", exception.what());
+                reportFolder.clear();
+            }
+        }
         for (const auto& issue : loaded.Issues)
         {
             logger.Warn("Settings: {}", ToString(issue));
@@ -425,8 +447,17 @@ int wmain(int argc, wchar_t** argv)
 
         const RunOutcome outcome = line->Command == "info"
                                        ? RunOutcome{.ExitCode = ShowInfo(*line->Folder, logger), .LeftRunning = false}
-                                       : Run(*line, config, logger);
+                                       : Run(*line, config, reportFolder, logger);
         const int exitCode = outcome.ExitCode;
+        if (outcome.LeftRunning)
+        {
+            OpenEra::App::FinishRunReport(std::format("finished: exit code {:#x}, with title threads still running",
+                                                      std::bit_cast<uint32_t>(exitCode)));
+        }
+        if (!reportFolder.empty())
+        {
+            logger.Info("Report: saved in {}", reportFolder.string());
+        }
         if (window && window->IsOpen())
         {
             logger.Info("openera: finished with exit code {}. Close the log window to exit.", exitCode);
