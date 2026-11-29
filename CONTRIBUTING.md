@@ -197,7 +197,7 @@ Use the **Compatibility report** issue template to report how a title behaves un
 
 - **Titles:** only report titles you own, run from your own unpacked title folder.
 - **Never attach, upload or link game files, dumps, keys or packages,** not even "just one file" for debugging.
-- **Logs:** run with `--log-file` and paste the relevant part of the log, including the unimplemented-call summary, into the report. Remove anything personal first, such as your user name in paths.
+- **Logs:** every run keeps a report folder, `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Reports\<time>\`, which OpenEra prints when the run starts and ends. Attach its `openera.log` and paste its `summary.txt` into the report. Remove anything personal first, such as your user name in paths.
 - **Details:** give the OpenEra commit you tested, your Windows version, CPU and GPU, and the furthest point the title reached.
 - **Problems in OpenEra itself:** open a separate issue for each, linked from the report, so each can be tracked and fixed on its own.
 

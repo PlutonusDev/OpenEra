@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <string>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -14,6 +17,7 @@
 #include <Windows.h>
 #include <timeapi.h>
 
+#include "App/RunReport.h"
 #include "App/Settings.h"
 #include "Core/Logger.h"
 #include "Graphics/GraphicsShims.h"
@@ -165,6 +169,47 @@ private:
     std::filesystem::path m_previousDirectory;
     LPTOP_LEVEL_EXCEPTION_FILTER m_previousFilter = nullptr;
     bool m_keep = false;
+};
+
+std::string ReportTime()
+{
+    return std::format("{:%Y-%m-%d %H:%M:%S} UTC",
+                       std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
+}
+
+// Runs this launch's report (RunReport.h) and finishes it on the way out, unless kept for
+// title threads that are still running.
+class ReportScope
+{
+public:
+    ReportScope(const std::filesystem::path& folder, Kernel::StubRegistry& stubs, std::string header)
+        : m_active(!folder.empty())
+    {
+        if (m_active)
+        {
+            StartRunReport(folder, stubs, std::move(header));
+        }
+    }
+
+    ~ReportScope()
+    {
+        if (m_active)
+        {
+            FinishRunReport(m_status);
+        }
+    }
+
+    ReportScope(const ReportScope&) = delete;
+    ReportScope& operator=(const ReportScope&) = delete;
+    ReportScope(ReportScope&&) = delete;
+    ReportScope& operator=(ReportScope&&) = delete;
+
+    void SetStatus(std::string status) noexcept { m_status = std::move(status); }
+    void Keep() noexcept { m_active = false; }
+
+private:
+    bool m_active;
+    std::string m_status = "ended: the title couldn't be loaded or started (see openera.log)";
 };
 
 // Keeps the file shims pointed at `files` while it's alive.
@@ -330,6 +375,13 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
                 config.Config->TitleId, executable->Name);
 
     auto session = std::make_unique<TitleSession>(logger);
+    // After the session: it finishes the report before the stubs it reads go away.
+    ReportScope report(options.ReportDirectory, session->Stubs,
+                       std::format("OpenEra report\r\nOpenEra: {}\r\nTitle: {} {} ({}), executable {} ({})\r\n"
+                                   "Started: {}\r\nLog: openera.log, next to this file\r\n",
+                                   options.OpenEraVersion.empty() ? "unknown" : options.OpenEraVersion,
+                                   config.Config->IdentityName, config.Config->Version, config.Config->TitleId,
+                                   executable->Name, executable->TargetDeviceFamily, ReportTime()));
     if (!Loader::RegisterLoaderShims(session->Shims) ||
         !Graphics::RegisterGraphicsShims(session->Shims, &session->Stubs) ||
         !Kernel::RegisterGameRuntimeShims(session->Shims, &session->Stubs))
@@ -403,6 +455,7 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
         active.Keep();
         process.Keep();
         session->Stubs.LogSummary();
+        report.Keep();                   // Its stubs stay with the title; the caller finishes it.
         std::ignore = session.release(); // Intentionally kept for those threads.
         result.LeftRunning = true;
         return result;
@@ -410,6 +463,14 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
 
     manager.Shutdown();
     session->Stubs.LogSummary();
+    if (result.ExitCode)
+    {
+        report.SetStatus(std::format("finished: the title exited with code {:#x}", *result.ExitCode));
+    }
+    else if (result.Error == LaunchError::None)
+    {
+        report.SetStatus("finished: loaded and linked, not started");
+    }
     return result;
 }
 } // namespace OpenEra::App
