@@ -29,11 +29,14 @@ inline constexpr uint32_t kGpuAccess = 0x0000'1000 | 0x0000'2000 | 0x0001'0000;
 inline constexpr uint32_t kGpuProtections = kGpuAccess | 0x0002'0000 | 0x0004'0000;
 
 // XMemVirtualAlloc's allocator attributes, likewise observed: 0x1 for CPU memory, 0x2 for graphics
-// memory, 0x4 for graphics memory below 4 GiB, and a 7 in bits 12-15 for an address below 2^40.
+// memory, 0x4 for graphics memory below 4 GiB, 0x20 for a reservation physical pages are mapped into,
+// and a 7 in bits 12-15 for an address below 2^40.
 inline constexpr uint64_t kXMemGraphics = 0x2;
 inline constexpr uint64_t kXMem32BitAddress = 0x4;
 inline constexpr uint64_t kXMemAddressBitsMask = 0xF000;
 inline constexpr uint64_t kXMem40BitAddress = 0x7000;
+// Reservations physical pages are mapped into (XMemMapPhysicalPages).
+inline constexpr uint64_t kXMemMappable = 0x20;
 
 // VirtualAlloc flags split into what desktop Windows documents and the rest.
 struct VirtualAllocFlags

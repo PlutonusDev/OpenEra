@@ -1,0 +1,421 @@
+#include "PhysicalMemory.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <iterator>
+#include <optional>
+#include <utility>
+
+#include <Windows.h>
+
+namespace OpenEra::Kernel
+{
+namespace
+{
+using VirtualAlloc2Function = PVOID WINAPI(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+using MapViewOfFile3Function = PVOID WINAPI(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
+                                            MEM_EXTENDED_PARAMETER*, ULONG);
+using UnmapViewOfFile2Function = BOOL WINAPI(HANDLE, PVOID, ULONG);
+
+template <typename Function>
+Function* FindKernelBase(const char* name) noexcept
+{
+    const HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
+    auto* const proc = kernelBase == nullptr ? nullptr : GetProcAddress(kernelBase, name);
+    return std::bit_cast<Function*>(std::bit_cast<uintptr_t>(proc));
+}
+
+// Looked up so systems before Windows 10 1803 still load.
+struct Functions
+{
+    VirtualAlloc2Function* VirtualAlloc2 = FindKernelBase<VirtualAlloc2Function>("VirtualAlloc2");
+    MapViewOfFile3Function* MapViewOfFile3 = FindKernelBase<MapViewOfFile3Function>("MapViewOfFile3");
+    UnmapViewOfFile2Function* UnmapViewOfFile2 = FindKernelBase<UnmapViewOfFile2Function>("UnmapViewOfFile2");
+};
+
+const Functions& Api() noexcept
+{
+    static const Functions kFunctions;
+    return kFunctions;
+}
+
+struct HandleCloser
+{
+    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
+};
+using UniqueHandle = std::unique_ptr<void, HandleCloser>;
+
+// Sections are made at least this large, in whole clusters.
+constexpr uint64_t kSectionPages = 1024;
+
+enum class EntryState : uint8_t
+{
+    Unsplit, // Still part of a larger placeholder.
+    Placeholder,
+    Mapped,
+};
+} // namespace
+
+struct PhysicalMemory::Section
+{
+    UniqueHandle Handle;
+    uint64_t First = 0;
+    uint64_t Pages = 0;
+    Core::RangeAllocator Free;
+    // Page indices from here up have never been handed out, so they're still zero.
+    uint64_t HighWater = 0;
+};
+
+struct PhysicalMemory::Region
+{
+    uint64_t Base = 0;
+    uint64_t Size = 0;
+    uint64_t EntryBytes = 0;
+    bool ReadOnly = false;
+    std::vector<EntryState> Entries;
+};
+
+// Running out of memory for it ends the process, as it would for any static.
+// NOLINTNEXTLINE(bugprone-exception-escape): see above.
+[[gsl::suppress("f.6")]] PhysicalMemory& PhysicalMemory::Instance() noexcept
+{
+    static PhysicalMemory& instance = *std::make_unique<PhysicalMemory>().release();
+    return instance;
+}
+
+PhysicalMemory::PhysicalMemory() = default;
+
+// Unmapping and freeing address space doesn't throw.
+[[gsl::suppress("f.6")]] PhysicalMemory::~PhysicalMemory()
+{
+    try
+    {
+        while (!m_regions.empty())
+        {
+            Release(std::bit_cast<void*>(m_regions.begin()->first));
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): what's left goes with the process.
+    {
+    }
+}
+
+bool PhysicalMemory::Supported() noexcept
+{
+    const auto& api = Api();
+    return api.VirtualAlloc2 != nullptr && api.MapViewOfFile3 != nullptr && api.UnmapViewOfFile2 != nullptr;
+}
+
+PhysicalMemory::Section* PhysicalMemory::NewSection(uint64_t pages)
+{
+    const uint64_t count = ((std::max(pages, kSectionPages) + kClusterPages - 1) / kClusterPages) * kClusterPages;
+    // The size goes in as its high and low halves.
+    const auto halves = std::bit_cast<std::array<DWORD, 2>>(count * kPageBytes);
+    UniqueHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, halves.back(),
+                                           halves.front(), nullptr));
+    if (!handle)
+    {
+        return nullptr;
+    }
+    auto section = std::make_unique<Section>();
+    section->Handle = std::move(handle);
+    section->First = m_nextPage;
+    section->Pages = count;
+    section->Free = Core::RangeAllocator(m_nextPage, count);
+    m_nextPage += count;
+    return m_sections.emplace(section->First, std::move(section)).first->second.get();
+}
+
+PhysicalMemory::Section* PhysicalMemory::SectionOf(uint64_t page) const
+{
+    const auto found = m_sections.upper_bound(page);
+    if (found == m_sections.begin())
+    {
+        return nullptr;
+    }
+    Section* const section = std::prev(found)->second.get();
+    return page - section->First < section->Pages ? section : nullptr;
+}
+
+// Clears pages that were handed out before, through a view of their own.
+void PhysicalMemory::Zero(Section& section, uint64_t first, uint64_t count) noexcept
+{
+    const uint64_t index = first - section.First;
+    if (index < section.HighWater)
+    {
+        const uint64_t used = std::min(count, section.HighWater - index);
+        const auto offset = std::bit_cast<std::array<DWORD, 2>>(index * kPageBytes);
+        if (void* const view =
+                MapViewOfFile(section.Handle.get(), FILE_MAP_WRITE, offset.back(), offset.front(), used * kPageBytes))
+        {
+            std::memset(view, 0, used * kPageBytes);
+            UnmapViewOfFile(view);
+        }
+    }
+    section.HighWater = std::max(section.HighWater, index + count);
+}
+
+uint64_t PhysicalMemory::Allocate(std::span<uint64_t> pages, bool clusters)
+{
+    const std::scoped_lock lock(m_mutex);
+    const uint64_t run = clusters ? kClusterPages : 1;
+    const uint64_t wanted = pages.size() - (pages.size() % run);
+    uint64_t filled = 0;
+    while (filled < wanted)
+    {
+        Section* home = nullptr;
+        std::optional<uint64_t> first;
+        for (const auto& [start, section] : m_sections)
+        {
+            first = section->Free.Allocate(run, run);
+            if (first)
+            {
+                home = section.get();
+                break;
+            }
+        }
+        if (home == nullptr)
+        {
+            home = NewSection(wanted - filled);
+            first = home == nullptr ? std::nullopt : home->Free.Allocate(run, run);
+            if (!first)
+            {
+                break;
+            }
+        }
+        Zero(*home, *first, run);
+        for (uint64_t page = 0; page < run; ++page)
+        {
+            pages.subspan(filled + page).front() = *first + page;
+        }
+        filled += run;
+    }
+    m_allocated += filled;
+    return filled;
+}
+
+bool PhysicalMemory::Free(std::span<const uint64_t> pages)
+{
+    const std::scoped_lock lock(m_mutex);
+    bool all = true;
+    for (const uint64_t page : pages)
+    {
+        Section* const section = SectionOf(page);
+        if (section == nullptr || !section->Free.Free(page, 1))
+        {
+            all = false;
+            continue;
+        }
+        --m_allocated;
+    }
+    // Empty sections go, but one is kept for the next allocation. Mapped views keep their pages alive.
+    bool spare = false;
+    std::erase_if(m_sections,
+                  [&spare](const auto& entry) noexcept
+                  {
+                      if (!entry.second->Free.Empty())
+                      {
+                          return false;
+                      }
+                      if (!spare)
+                      {
+                          spare = true;
+                          return false;
+                      }
+                      return true;
+                  });
+    return all;
+}
+
+// MEM_EXTENDED_PARAMETER is a union by its API definition.
+[[gsl::suppress("type.7")]] void* PhysicalMemory::Reserve(uint64_t size, uint64_t entryBytes, bool readOnly,
+                                                          uint64_t limit)
+{
+    if (!Supported() || size == 0 || (entryBytes != kPageBytes && entryBytes != kPageBytes * kClusterPages))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    const uint64_t bytes = ((size + entryBytes - 1) / entryBytes) * entryBytes;
+    MEM_ADDRESS_REQUIREMENTS requirements{};
+    requirements.Alignment = entryBytes > kPageBytes ? entryBytes : 0;
+    requirements.HighestEndingAddress = limit == 0 ? nullptr : std::bit_cast<void*>(limit - 1);
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &requirements;
+    const bool placed = requirements.Alignment != 0 || limit != 0;
+    void* const base = Api().VirtualAlloc2(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                           PAGE_NOACCESS, placed ? &parameter : nullptr, placed ? 1 : 0);
+    if (base == nullptr)
+    {
+        return nullptr;
+    }
+    const std::scoped_lock lock(m_mutex);
+    auto region = std::make_unique<Region>();
+    region->Base = std::bit_cast<uint64_t>(base);
+    region->Size = bytes;
+    region->EntryBytes = entryBytes;
+    region->ReadOnly = readOnly;
+    // A one-entry reservation is already that entry's own placeholder.
+    region->Entries.assign(bytes / entryBytes, bytes == entryBytes ? EntryState::Placeholder : EntryState::Unsplit);
+    m_regions.emplace(region->Base, std::move(region));
+    return base;
+}
+
+PhysicalMemory::Region* PhysicalMemory::RegionOf(uint64_t address) const
+{
+    const auto found = m_regions.upper_bound(address);
+    if (found == m_regions.begin())
+    {
+        return nullptr;
+    }
+    Region* const region = std::prev(found)->second.get();
+    return address - region->Base < region->Size ? region : nullptr;
+}
+
+bool PhysicalMemory::Owns(const void* address) const
+{
+    const std::scoped_lock lock(m_mutex);
+    return RegionOf(std::bit_cast<uint64_t>(address)) != nullptr;
+}
+
+void PhysicalMemory::UnmapEntry(Region& region, uint64_t entry) noexcept
+{
+    if (region.Entries.at(entry) == EntryState::Mapped)
+    {
+        Api().UnmapViewOfFile2(GetCurrentProcess(), std::bit_cast<void*>(region.Base + (entry * region.EntryBytes)),
+                               MEM_PRESERVE_PLACEHOLDER);
+        region.Entries.at(entry) = EntryState::Placeholder;
+    }
+}
+
+bool PhysicalMemory::MapEntry(Region& region, uint64_t entry, uint64_t page)
+{
+    const uint64_t pages = region.EntryBytes / kPageBytes;
+    const Section* const section = SectionOf(page);
+    if (section == nullptr || page + pages > section->First + section->Pages)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    void* const address = std::bit_cast<void*>(region.Base + (entry * region.EntryBytes));
+    if (region.Entries.at(entry) == EntryState::Unsplit)
+    {
+        // Splits the entry's range off the placeholder it's part of; it may be all that's left of it.
+        if (VirtualFree(address, region.EntryBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == FALSE)
+        {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(address, &info, sizeof(info)) == 0 || info.AllocationBase != address ||
+                info.RegionSize != region.EntryBytes)
+            {
+                return false;
+            }
+        }
+        region.Entries.at(entry) = EntryState::Placeholder;
+    }
+    const void* const view = Api().MapViewOfFile3(
+        section->Handle.get(), GetCurrentProcess(), address, (page - section->First) * kPageBytes, region.EntryBytes,
+        MEM_REPLACE_PLACEHOLDER, region.ReadOnly ? PAGE_READONLY : PAGE_READWRITE, nullptr, 0);
+    if (view == nullptr)
+    {
+        return false;
+    }
+    region.Entries.at(entry) = EntryState::Mapped;
+    return true;
+}
+
+bool PhysicalMemory::Map(void* address, uint64_t count, std::span<const uint64_t> pages)
+{
+    const std::scoped_lock lock(m_mutex);
+    const auto at = std::bit_cast<uint64_t>(address);
+    Region* const region = RegionOf(at);
+    if (region == nullptr || (at - region->Base) % region->EntryBytes != 0 ||
+        count > region->Entries.size() - ((at - region->Base) / region->EntryBytes) ||
+        (!pages.empty() && pages.size() < count))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const uint64_t first = (at - region->Base) / region->EntryBytes;
+    for (uint64_t index = 0; index < count; ++index)
+    {
+        UnmapEntry(*region, first + index);
+        if (!pages.empty() && !MapEntry(*region, first + index, pages.subspan(index).front()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PhysicalMemory::MapScatter(std::span<void* const> addresses, std::span<const uint64_t> pages)
+{
+    if (pages.size() < addresses.size())
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const std::scoped_lock lock(m_mutex);
+    for (size_t index = 0; index < addresses.size(); ++index)
+    {
+        const auto at = std::bit_cast<uint64_t>(addresses.subspan(index).front());
+        Region* const region = RegionOf(at);
+        if (region == nullptr || (at - region->Base) % region->EntryBytes != 0)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        const uint64_t entry = (at - region->Base) / region->EntryBytes;
+        UnmapEntry(*region, entry);
+        if (!MapEntry(*region, entry, pages.subspan(index).front()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PhysicalMemory::Release(void* reservation)
+{
+    const std::scoped_lock lock(m_mutex);
+    const auto found = m_regions.find(std::bit_cast<uint64_t>(reservation));
+    if (found == m_regions.end())
+    {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return false;
+    }
+    Region& region = *found->second;
+    for (uint64_t entry = 0; entry < region.Entries.size(); ++entry)
+    {
+        UnmapEntry(region, entry);
+    }
+    // Each placeholder the reservation was split into is freed on its own.
+    for (uint64_t at = region.Base; at < region.Base + region.Size;)
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(std::bit_cast<void*>(at), &info, sizeof(info)) == 0)
+        {
+            break;
+        }
+        const uint64_t next = std::bit_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+        VirtualFree(info.AllocationBase, 0, MEM_RELEASE);
+        at = next;
+    }
+    m_regions.erase(found);
+    return true;
+}
+
+uint64_t PhysicalMemory::AllocatedPages() const
+{
+    const std::scoped_lock lock(m_mutex);
+    return m_allocated;
+}
+
+size_t PhysicalMemory::SectionCount() const
+{
+    const std::scoped_lock lock(m_mutex);
+    return m_sections.size();
+}
+} // namespace OpenEra::Kernel

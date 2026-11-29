@@ -1,0 +1,81 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <vector>
+
+#include "Core/RangeAllocator.h"
+
+namespace OpenEra::Kernel
+{
+// Console physical pages on desktop Windows. A title allocates page numbers, then maps them into
+// reservations, the same page at several addresses if it likes.
+// - A page is a 64 KiB frame of a pagefile section. Frames are numbered across sections and handed out
+//   by a range allocator, so a 2 MiB cluster is 32 consecutive frames of one section.
+// - A reservation is a placeholder. Mapping a page there splits off the entry's placeholder and maps a
+//   view of the frame into it; unmapping puts the placeholder back.
+// - Views keep their section's pages alive, so freeing pages while they're mapped doesn't unmap them.
+// Thread-safe.
+class PhysicalMemory
+{
+public:
+    static constexpr uint64_t kPageBytes = 0x1'0000;
+    static constexpr uint64_t kClusterPages = 32; // 2 MiB.
+
+    // The process-wide instance. Never destroyed: views of its sections may outlive anything.
+    [[nodiscard]] static PhysicalMemory& Instance() noexcept;
+
+    // The standard containers may allocate; failing that throws.
+    [[gsl::suppress("f.6")]] PhysicalMemory();
+    ~PhysicalMemory();
+    PhysicalMemory(const PhysicalMemory&) = delete;
+    PhysicalMemory& operator=(const PhysicalMemory&) = delete;
+    PhysicalMemory(PhysicalMemory&&) = delete;
+    PhysicalMemory& operator=(PhysicalMemory&&) = delete;
+
+    // Whether placeholders and section views are available (Windows 10 1803+).
+    [[nodiscard]] static bool Supported() noexcept;
+
+    // Fills `pages` with zero-filled pages, in runs of kClusterPages consecutive numbers when
+    // `clusters` is set (then only whole clusters). Returns how many it filled.
+    [[nodiscard]] uint64_t Allocate(std::span<uint64_t> pages, bool clusters);
+    // Returns pages Allocate gave out. False if any isn't allocated; the others are still freed.
+    bool Free(std::span<const uint64_t> pages);
+
+    // Address space pages can be mapped into, `entryBytes` (64 KiB or 2 MiB) per page-array entry,
+    // aligned to it and ending below `limit` if not 0. Null with the last error set if it can't be made.
+    [[nodiscard]] void* Reserve(uint64_t size, uint64_t entryBytes, bool readOnly, uint64_t limit);
+    // Whether `address` is in a reservation.
+    [[nodiscard]] bool Owns(const void* address) const;
+    // Maps `count` entries from `address`: entry i gets the page run starting at pages[i] (an entry of
+    // a 2 MiB reservation takes kClusterPages consecutive pages). Empty `pages` unmaps them instead.
+    bool Map(void* address, uint64_t count, std::span<const uint64_t> pages);
+    // Maps pages[i] at addresses[i], each the start of an entry of some reservation.
+    bool MapScatter(std::span<void* const> addresses, std::span<const uint64_t> pages);
+    // VirtualFree(MEM_RELEASE) of a reservation: unmaps what's mapped and frees the address space.
+    bool Release(void* reservation);
+
+    [[nodiscard]] uint64_t AllocatedPages() const;
+    [[nodiscard]] size_t SectionCount() const;
+
+private:
+    struct Section;
+    struct Region;
+
+    Section* NewSection(uint64_t pages);
+    Section* SectionOf(uint64_t page) const;
+    static void Zero(Section& section, uint64_t first, uint64_t count) noexcept;
+    bool MapEntry(Region& region, uint64_t entry, uint64_t page);
+    static void UnmapEntry(Region& region, uint64_t entry) noexcept;
+    Region* RegionOf(uint64_t address) const;
+
+    mutable std::mutex m_mutex;
+    std::map<uint64_t, std::unique_ptr<Section>> m_sections; // By first page number.
+    std::map<uint64_t, std::unique_ptr<Region>> m_regions;   // By base address.
+    uint64_t m_nextPage = 0x1000;
+    uint64_t m_allocated = 0;
+};
+} // namespace OpenEra::Kernel
