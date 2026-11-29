@@ -18,6 +18,7 @@
 #include <wrl/client.h>
 
 #include "Graphics/DxgiFactory.h"
+#include "Kernel/Recording.h"
 #include "Kernel/ShimGuard.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
@@ -57,10 +58,7 @@ void Record(std::string_view symbol, std::string_view note) noexcept
 
 std::string FormatGuid(const GUID& id)
 {
-    const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(id.Data4);
-    return std::format("{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}", id.Data1, id.Data2,
-                       id.Data3, bytes.at(0), bytes.at(1), bytes.at(2), bytes.at(3), bytes.at(4), bytes.at(5),
-                       bytes.at(6), bytes.at(7));
+    return Kernel::FormatGuid(std::bit_cast<Kernel::GuidBytes>(id));
 }
 
 // The kinds of console object OpenEra hands out. Each has its own vtable.
@@ -898,16 +896,7 @@ std::string Describe(uint64_t value)
     const auto* const object = std::bit_cast<const void*>(value);
     if (!IsStandIn(object))
     {
-        // For pointers to readable memory, the first 16 bytes: an interface ID, or a structure's start.
-        MEMORY_BASIC_INFORMATION info{};
-        if (value > 0xFFFF && VirtualQuery(object, &info, sizeof(info)) != 0 && info.State == MEM_COMMIT &&
-            (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 &&
-            std::bit_cast<uint64_t>(info.BaseAddress) + info.RegionSize - value >= sizeof(GUID))
-        {
-            const GUID peek = *static_cast<const GUID*>(object);
-            return std::format("{:#x} -> {}", value, FormatGuid(peek));
-        }
-        return std::format("{:#x}", value);
+        return Kernel::DescribeArgument(value);
     }
     return std::format("{:#x} ({} stand-in)", value, NameOf(static_cast<const StandIn*>(object)->Type));
 }

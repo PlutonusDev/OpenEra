@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "Kernel/Async.h"
+#include "Kernel/RuntimeInterfaces.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/TaskQueue.h"
 
@@ -202,8 +203,29 @@ DeviceType DeviceForFamily(std::string_view family) noexcept
     return DeviceType::Unknown;
 }
 
-bool RegisterGameRuntimeShims(ShimRegistry& shims)
+GameRuntimeTitle CurrentGameRuntimeTitle() noexcept
 {
+    return CurrentTitle();
+}
+
+int32_t Gdk::GameGetXboxTitleId(uint32_t* titleId) noexcept
+{
+    return XGameGetXboxTitleIdShim(titleId);
+}
+
+int32_t Gdk::SystemGetConsoleId(size_t size, char* consoleId, size_t* used) noexcept
+{
+    return XSystemGetConsoleIdShim(size, consoleId, used);
+}
+
+int32_t Gdk::SystemGetXboxLiveSandboxId(size_t size, char* sandboxId, size_t* used) noexcept
+{
+    return XSystemGetXboxLiveSandboxIdShim(size, sandboxId, used);
+}
+
+bool RegisterGameRuntimeShims(ShimRegistry& shims, StubRegistry* stubs)
+{
+    SetRuntimeInterfaceStubs(stubs);
     ShimModule runtime("xgameruntime.dll", StubKind::GameCoreApi);
     const bool exported =
         runtime.Export("XGameRuntimeInitialize", ToShimProc(&XGameRuntimeInitializeShim)) &&
@@ -235,7 +257,7 @@ bool RegisterGameRuntimeShims(ShimRegistry& shims)
         runtime.Export("XAsyncGetResultSize", ToShimProc(&Gdk::AsyncGetResultSize)) &&
         runtime.Export("XAsyncGetResult", ToShimProc(&Gdk::AsyncGetResult)) &&
         runtime.Export("XAsyncCancel", ToShimProc(&Gdk::AsyncCancel)) &&
-        runtime.Export("XAsyncRun", ToShimProc(&Gdk::AsyncRun));
+        runtime.Export("XAsyncRun", ToShimProc(&Gdk::AsyncRun)) && ExportRuntimeInterfaces(runtime);
     return exported && shims.Register(std::move(runtime));
 }
 } // namespace OpenEra::Kernel

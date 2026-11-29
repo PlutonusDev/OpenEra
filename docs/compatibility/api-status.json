@@ -14,7 +14,9 @@
             "XSystemGetConsoleId": "implemented",
             "XSystemGetAppSpecificDeviceId": "missing",
             "XSystemGetXboxLiveSandboxId": "implemented",
+            "XSystemGetAnalyticsInfo": "implemented",
             "XPackageGetCurrentProcessPackageIdentifier": "missing",
+            "XPackageGetUserLocale": "implemented",
             "XLaunchUri": "missing",
             "XPackageEnumeratePackages": "missing"
           }
@@ -105,8 +107,8 @@
             "XMemAllocDefault": "missing",
             "XMemFreeDefault": "missing",
             "XMemSetAllocationHooks": "missing",
-            "XThreadIsTimeSensitive": "missing",
-            "XThreadSetTimeSensitive": "missing"
+            "XThreadIsTimeSensitive": "implemented",
+            "XThreadSetTimeSensitive": "implemented"
           }
         }
       ]
