@@ -214,37 +214,30 @@ void StubRegistry::Reset() noexcept
     }
 }
 
-std::vector<std::string> StubRegistry::SummaryLines() const
-{
-    auto records = Snapshot();
-    if (records.empty())
-    {
-        return {"Stub summary: no unimplemented calls"};
-    }
-    std::ranges::stable_sort(records, std::ranges::greater{}, &StubRecord::HitCount);
-    uint64_t totalHits = 0;
-    for (const auto& record : records)
-    {
-        totalHits += record.HitCount;
-    }
-    std::vector<std::string> lines;
-    lines.reserve(records.size() + 1);
-    lines.push_back(std::format("Stub summary: {} unimplemented stubs, {} hits", records.size(), totalHits));
-    for (const auto& record : records)
-    {
-        lines.push_back(std::format("  {:>8}  {:<11}  {}{}{}", record.HitCount, ToString(record.Kind),
-                                    FormatStubId(record), record.Note.empty() ? "" : " - ", record.Note));
-    }
-    return lines;
-}
-
 void StubRegistry::LogSummary() const noexcept
 {
     try
     {
-        for (const auto& line : SummaryLines())
+        auto records = Snapshot();
+        auto& logger = m_logger.get();
+        if (records.empty())
         {
-            m_logger.get().Info("{}", line);
+            logger.Info("Stub summary: no unimplemented calls");
+            return;
+        }
+
+        std::ranges::stable_sort(records, std::ranges::greater{}, &StubRecord::HitCount);
+        uint64_t totalHits = 0;
+        for (const auto& record : records)
+        {
+            totalHits += record.HitCount;
+        }
+
+        logger.Info("Stub summary: {} unimplemented stubs, {} hits", records.size(), totalHits);
+        for (const auto& record : records)
+        {
+            logger.Info("  {:>8}  {:<11}  {}{}{}", record.HitCount, ToString(record.Kind), FormatStubId(record),
+                        record.Note.empty() ? "" : " - ", record.Note);
         }
     }
     catch (...)
