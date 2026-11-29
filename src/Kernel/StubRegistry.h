@@ -62,7 +62,9 @@ public:
 
     void Reset() noexcept;
 
-    // Logs one line per stub, most-hit first.
+    // A heading, then one line per stub, most-hit first. Throws std::bad_alloc.
+    [[nodiscard]] std::vector<std::string> SummaryLines() const;
+    // Logs SummaryLines.
     void LogSummary() const noexcept;
 
     // Operations that failed on allocation or locking errors.

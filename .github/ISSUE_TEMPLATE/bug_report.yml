@@ -63,6 +63,6 @@ body:
     attributes:
       label: Log file
       description: |
-        If it happened while running a title, attach a log file. Drag it into this box, or click the bar under the box to choose it.
-        To save one, run the title again with `--log-file`, for example `openera run <title folder> --log-file openera.log`. That writes `openera.log` in the folder you ran it from.
+        If it happened while running a title, attach `openera.log`. Drag it into this box, or click the bar under the box to choose it.
+        Every run saves one in `%LOCALAPPDATA%\OpenEra\Titles\<title identity>\Reports\<start time>\`. OpenEra prints the folder when the run starts and ends. Open the newest one.
       placeholder: Drop openera.log here.
