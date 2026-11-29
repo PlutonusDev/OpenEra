@@ -124,7 +124,7 @@ void GpuAddressMap::Fill(uint64_t title, uint64_t size, uint64_t desktop)
 std::optional<GpuAddressMap::Range> GpuAddressMap::Find(uint64_t title) const
 {
     const std::scoped_lock lock(m_mutex);
-    auto found = m_ranges.upper_bound(title);
+    const auto found = m_ranges.upper_bound(title);
     if (found == m_ranges.begin())
     {
         return std::nullopt;

@@ -498,7 +498,7 @@ void UnifiedMemory::UnmapBacking(const Segment& segment)
 
 const UnifiedMemory::Segment* UnifiedMemory::FindLocked(uint64_t title) const
 {
-    auto found = m_segments.upper_bound(title);
+    const auto found = m_segments.upper_bound(title);
     if (found == m_segments.begin())
     {
         return nullptr;
