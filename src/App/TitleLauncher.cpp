@@ -27,6 +27,7 @@
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
 #include "Kernel/TitleFileSystem.h"
+#include "Loader/CrashReporting.h"
 #include "Loader/HostModules.h"
 #include "Loader/ImageInitializer.h"
 #include "Loader/ImageMemory.h"
@@ -168,6 +169,50 @@ public:
 private:
     std::filesystem::path m_previousDirectory;
     LPTOP_LEVEL_EXCEPTION_FILTER m_previousFilter = nullptr;
+    bool m_keep = false;
+};
+
+// A crash in title code (Loader::ArmCrashReporting): the summary goes to the log and the report.
+void OnTitleCrash(void* stubs, std::string_view description) noexcept
+{
+    if (stubs != nullptr)
+    {
+        static_cast<const Kernel::StubRegistry*>(stubs)->LogSummary();
+    }
+    try
+    {
+        FinishRunReport(std::format("crashed: {}", description));
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the crash is already in the log.
+    {
+    }
+}
+
+// Reports crashes in title code while it's alive, unless kept for title threads still running.
+class CrashReportingScope
+{
+public:
+    CrashReportingScope(Logger& logger, Kernel::StubRegistry& stubs) noexcept
+    {
+        Loader::ArmCrashReporting(logger, &OnTitleCrash, &stubs);
+    }
+
+    ~CrashReportingScope()
+    {
+        if (!m_keep)
+        {
+            Loader::DisarmCrashReporting();
+        }
+    }
+
+    CrashReportingScope(const CrashReportingScope&) = delete;
+    CrashReportingScope& operator=(const CrashReportingScope&) = delete;
+    CrashReportingScope(CrashReportingScope&&) = delete;
+    CrashReportingScope& operator=(CrashReportingScope&&) = delete;
+
+    void Keep() noexcept { m_keep = true; }
+
+private:
     bool m_keep = false;
 };
 
@@ -419,6 +464,8 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
     TitleProcessScope process({.Image = image, .CommandLine = Kernel::BuildCommandLine(image, options.Arguments)},
                               folder, logger);
     ActiveManagerScope active(manager);
+    // From here on title code runs: TLS callbacks and DllMain while loading, then the entry point.
+    CrashReportingScope crashes(logger, session->Stubs);
     const TimerResolutionScope timer;
     if (!timer.Raised())
     {
@@ -456,6 +503,7 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
         process.Keep();
         session->Stubs.LogSummary();
         report.Keep();                   // Its stubs stay with the title; the caller finishes it.
+        crashes.Keep();                  // Its threads can still crash.
         std::ignore = session.release(); // Intentionally kept for those threads.
         result.LeftRunning = true;
         return result;
