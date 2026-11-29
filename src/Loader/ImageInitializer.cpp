@@ -43,6 +43,8 @@ constexpr uint32_t kNotifierTemplateSize = 8;
 constexpr DWORD kMaxPath = 32'768;
 // How long the main thread gets to finish once another title thread asked to exit.
 constexpr DWORD kExitGraceMs = 2'000;
+// Gaps between "still running" lines while a title's entry point runs: at 10, 30 and 60 s, then every 5 min.
+constexpr std::array<DWORD, 4> kHeartbeatGapsMs = {10'000, 20'000, 30'000, 300'000};
 constexpr std::string_view kSlotFileName = "OpenEraTlsSlot.dll";
 
 struct LibraryDeleter
@@ -423,7 +425,17 @@ bool ImageInitializer::Attach(const LoadedModule& module)
     {
         return false;
     }
+    // Each step is logged as it starts, so a run that stops in title code shows where (#138).
+    if (module.Pe.Tls && !module.Pe.Tls->CallbackRvas.empty())
+    {
+        state.Log.get().Info("Modules: running {} TLS callback(s) of {}", module.Pe.Tls->CallbackRvas.size(),
+                             module.Name);
+    }
     RunTlsCallbacks(module, DLL_PROCESS_ATTACH);
+    if (IsDll(module.Pe) && module.Pe.OptionalHeader.AddressOfEntryPoint != 0)
+    {
+        state.Log.get().Info("Modules: calling {} DllMain(DLL_PROCESS_ATTACH)", module.Name);
+    }
     if (const auto result = CallDllMain(module, DLL_PROCESS_ATTACH))
     {
         state.Log.get().Info("Modules: {} DllMain(DLL_PROCESS_ATTACH) returned {}", module.Name, *result);
@@ -486,9 +498,23 @@ std::optional<uint32_t> ImageInitializer::RunEntryPoint(const LoadedModule& modu
         log.Warn("Modules: starting {} failed ({})", module.Name, GetLastError());
         return std::nullopt;
     }
+    log.Info("Modules: started {}'s entry point on thread {}", module.Name, GetThreadId(thread.get()));
     // The entry point returning, or any title thread ending "the process" (Kernel::RequestTitleExit).
+    // A title can run a long time without logging anything, so a quiet log says it's still running,
+    // which tells that apart from a hang in start-up.
     const std::array<HANDLE, 2> waits = {thread.get(), Kernel::TitleExitEvent()};
-    const DWORD signalled = WaitForMultipleObjects(2, waits.data(), FALSE, INFINITE);
+    DWORD signalled = WAIT_TIMEOUT;
+    uint64_t runningMs = 0;
+    for (size_t beat = 0; signalled == WAIT_TIMEOUT; ++beat)
+    {
+        const DWORD gap = kHeartbeatGapsMs.at(std::min(beat, kHeartbeatGapsMs.size() - 1));
+        signalled = WaitForMultipleObjects(2, waits.data(), FALSE, gap);
+        if (signalled == WAIT_TIMEOUT)
+        {
+            runningMs += gap;
+            log.Info("Modules: {} still running ({} s)", module.Name, runningMs / 1'000);
+        }
+    }
     if (signalled == WAIT_OBJECT_0 + 1 && WaitForSingleObject(thread.get(), kExitGraceMs) == WAIT_TIMEOUT)
     {
         // Another thread asked to exit; the main thread would have been ended with the process.

@@ -23,6 +23,7 @@
 #include "Kernel/ShimGuard.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/ThreadShims.h"
+#include "Loader/CrashReporting.h"
 #include "Loader/ModuleManager.h"
 
 namespace OpenEra::Loader
@@ -355,7 +356,9 @@ bool RegisterLoaderShims(Kernel::ShimRegistry& shims)
           "api-ms-win-core-file-l1-2-2.dll", "api-ms-win-core-memory-l1-1-0.dll", "api-ms-win-core-memory-l1-1-1.dll",
           "api-ms-win-core-memory-l1-1-2.dll", "api-ms-win-core-debug-l1-1-0.dll", "api-ms-win-core-debug-l1-1-1.dll",
           "api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll",
-          "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll"})
+          "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll",
+          "api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-errorhandling-l1-1-1.dll",
+          "api-ms-win-core-errorhandling-l1-1-2.dll", "api-ms-win-core-errorhandling-l1-1-3.dll"})
     {
         kernel.AddAlias(alias);
     }
@@ -375,7 +378,8 @@ bool RegisterLoaderShims(Kernel::ShimRegistry& shims)
         kernel.Export("GetModuleHandleExA", Kernel::ToShimProc(&GetModuleHandleExAShim)) &&
         kernel.Export("RtlPcToFileHeader", Kernel::ToShimProc(&RtlPcToFileHeaderShim)) &&
         Kernel::AddFileExports(kernel) && Kernel::AddMemoryExports(kernel) && Kernel::AddDebugOutputExports(kernel) &&
-        Kernel::AddThreadExports(kernel) && Kernel::AddProcessExports(kernel) && Kernel::AddExitExports(kernel);
+        Kernel::AddThreadExports(kernel) && Kernel::AddProcessExports(kernel) && Kernel::AddExitExports(kernel) &&
+        AddCrashExports(kernel);
 
     Kernel::ShimModule ntdll("ntdll.dll", Kernel::StubKind::Win32Import);
     ntdll.AddAlias("api-ms-win-core-rtlsupport-l1-1-0.dll");

@@ -131,7 +131,9 @@ Every `run` keeps a report in `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Reports\
 - **`openera.log`:** the whole log.
 - **`summary.txt`:** the title, OpenEra's version and the unimplemented calls the title made.
 
-Both are written as the title runs, so they survive a crash, a hang you end yourself, or closing OpenEra early. The summary's status line says how the run ended. If it still says `running`, OpenEra was killed or crashed. The newest 10 reports per title are kept. Attach both files to a [compatibility report](https://github.com/PlutonusDev/OpenEra/issues/new?template=compatibility_report.yml).
+Both are written as the title runs, so they survive a crash, a hang you end yourself, or closing OpenEra early. The summary's status line says how the run ended. If the title crashed, it gives the exception and where it happened, such as `crashed: 0xC0000005 (access violation reading 0x0) at game.exe+0x1a2b`. If it still says `running`, OpenEra itself was killed or crashed.
+
+The log names each start-up step as it begins: TLS callbacks, `DllMain` calls and the entry point. While a title runs it adds a "still running" line at 10, 30 and 60 seconds, then every 5 minutes. So a log that stops shows where. The newest 10 reports per title are kept. Attach both files to a [compatibility report](https://github.com/PlutonusDev/OpenEra/issues/new?template=compatibility_report.yml).
 
 #### Settings
 
