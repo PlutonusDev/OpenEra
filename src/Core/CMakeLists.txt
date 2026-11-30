@@ -9,7 +9,9 @@ add_library(OpenEraCore STATIC
     Assert.cpp
     Config.h
     Config.cpp
-    DebuggerSink.cpp)
+    DebuggerSink.cpp
+    RangeAllocator.h
+    RangeAllocator.cpp)
 add_library(OpenEra::Core ALIAS OpenEraCore)
 
 # Headers are included as "Core/ByteReader.h".

@@ -38,9 +38,20 @@ target_compile_options(OpenEraExitImage PRIVATE /GS-)
 target_link_options(OpenEraExitImage PRIVATE /NODEFAULTLIB /ENTRY:ExitImageStart /SUBSYSTEM:CONSOLE)
 target_link_libraries(OpenEraExitImage PRIVATE kernel32)
 
+# Crashes with nothing handling it, without the C runtime.
+add_executable(OpenEraCrashImage CrashImage.cpp)
+set_target_properties(OpenEraCrashImage PROPERTIES OUTPUT_NAME CrashImage)
+target_compile_options(OpenEraCrashImage PRIVATE /GS-)
+target_link_options(OpenEraCrashImage PRIVATE /NODEFAULTLIB /ENTRY:CrashImageStart /SUBSYSTEM:CONSOLE)
+target_link_libraries(OpenEraCrashImage PRIVATE kernel32)
+
 # A plain /MD program whose main returns, so the C runtime calls exit.
 add_executable(OpenEraCrtExitImage CrtExitImage.cpp)
 set_target_properties(OpenEraCrtExitImage PROPERTIES OUTPUT_NAME CrtExitImage MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+
+# Reaches its TLS through slot 0, as console executables do.
+add_executable(OpenEraSlotZeroImage SlotZeroImage.cpp)
+set_target_properties(OpenEraSlotZeroImage PROPERTIES OUTPUT_NAME SlotZeroImage MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
 
 # DelayImage delay-loads DelayTargetImage and DelayMissingImage; the latter is
 # built elsewhere so it's missing from the fixture directory.
@@ -56,4 +67,4 @@ target_link_libraries(OpenEraDelayImage PRIVATE OpenEraDelayTargetImage OpenEraD
 target_link_options(OpenEraDelayImage PRIVATE /DELAYLOAD:DelayTargetImage.dll /DELAYLOAD:DelayMissingImage.dll /DELAY:UNLOAD)
 
 add_custom_target(OpenEraFixtures DEPENDS OpenEraEhImage OpenEraStartImage OpenEraSyncImage OpenEraCrtFileImage OpenEraEntryImage
-    OpenEraIdentityImage OpenEraExitImage OpenEraCrtExitImage OpenEraDelayImage)
+    OpenEraIdentityImage OpenEraExitImage OpenEraCrashImage OpenEraCrtExitImage OpenEraDelayImage OpenEraSlotZeroImage)

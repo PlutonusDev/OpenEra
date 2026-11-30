@@ -18,6 +18,8 @@ add_library(OpenEraLoader STATIC
     UnwindRegistration.cpp
     ImageInitializer.h
     ImageInitializer.cpp
+    CrashReporting.h
+    CrashReporting.cpp
     GameConfig.h
     GameConfig.cpp)
 add_library(OpenEra::Loader ALIAS OpenEraLoader)

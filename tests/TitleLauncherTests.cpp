@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <Windows.h>
@@ -86,7 +87,9 @@ LaunchOptions OptionsFor(const TitleFolder& folder)
             .TlsSlot = OPENERA_TLS_SLOT,
             .WorkDirectory = std::filesystem::temp_directory_path() / "OpenEraTests",
             .OverlayDirectory = folder.Overlay(),
-            .Arguments = {}};
+            .Arguments = {},
+            .ReportDirectory = {},
+            .OpenEraVersion = {}};
 }
 } // namespace
 
@@ -288,6 +291,32 @@ TEST_CASE("The C runtime's exit after main returns only ends the title", "[launc
     CHECK(result.ExitCode == std::optional<uint32_t>(3));
 }
 
+TEST_CASE("A title's executable has TLS index 0, and the host keeps its own TLS", "[launcher][tls]")
+{
+    // The host's own thread-local values survive its TLS moving out of slot 0.
+    static thread_local int hostValue = 5;
+    hostValue = 9;
+    const TitleFolder folder("SlotZero");
+    folder.WriteConfig("SlotZeroImage.exe");
+    folder.AddImage("SlotZeroImage.exe", {});
+    Logger logger;
+    const auto result = RunTitleFolder(OptionsFor(folder), logger);
+    CHECK(result.Error == LaunchError::None);
+    CHECK(result.ExitCode == std::optional<uint32_t>(42));
+    CHECK(hostValue == 9);
+    int fresh = 0;
+    std::thread([&fresh] { fresh = hostValue; }).join();
+    CHECK(fresh == 5);
+
+    // And in openera itself.
+    const auto run =
+        RunLauncher(L"run \"" + folder.Path().wstring() + L"\" --set log.debugger=false --set \"files.overlay='" +
+                    folder.Overlay().wstring() + L"'\"");
+    INFO(run.Output);
+    CHECK(run.ExitCode == 42);
+    CHECK(run.Output.find("SlotZeroImage.exe uses TLS index 0") != std::string::npos);
+}
+
 TEST_CASE("openera logs its summary and exits with the title's code", "[launcher][exit]")
 {
     const TitleFolder folder("LauncherExit");
@@ -323,6 +352,39 @@ TEST_CASE("A C runtime title's exit runs its atexit handlers and openera exits c
     CHECK(run.ExitCode == 3); // Not a crash once the title's image is gone.
     CHECK(run.Output.find("atexit handler ran") != std::string::npos);
     CHECK(run.Output.find("Stub summary") != std::string::npos);
+}
+
+TEST_CASE("A crash in title code is logged with where it happened, then the summary", "[launcher][crash]")
+{
+    const TitleFolder folder("LauncherCrash");
+    folder.WriteConfig("CrashImage.exe");
+    folder.AddImage("CrashImage.exe", {});
+    const std::wstring common = L"run \"" + folder.Path().wstring() +
+                                L"\" --set log.debugger=false --set \"files.overlay='" + folder.Overlay().wstring() +
+                                L"'\"";
+
+    // Nothing handles it: logged, summarized, and the process ends with the exception code.
+    const auto crashed = RunLauncher(common);
+    INFO(crashed.Output);
+    CHECK(crashed.ExitCode == 0xC000'0005);
+    CHECK(crashed.Output.find("started CrashImage.exe's entry point on thread") != std::string::npos);
+    CHECK(crashed.Output.find(
+              "Crash: unhandled exception 0xC0000005 (access violation writing 0x0) at CrashImage.exe+0x") !=
+          std::string::npos);
+    CHECK(crashed.Output.find("Stub summary") != std::string::npos);
+
+    // The title's own filter still runs, after OpenEra's.
+    const auto filtered = RunLauncher(common + L" -- --filter");
+    INFO(filtered.Output);
+    CHECK(filtered.Output.find("Crash: unhandled exception 0xC0000005") != std::string::npos);
+    CHECK(filtered.Output.find("title filter ran") != std::string::npos);
+    CHECK(filtered.Output.find("Crash: unhandled exception") < filtered.Output.find("title filter ran"));
+
+    // A title that runs quietly is reported as still running, so a later stop is placed in time.
+    const auto quiet = RunLauncher(common + L" -- --wait");
+    INFO(quiet.Output);
+    CHECK(quiet.Output.find("CrashImage.exe still running (10 s)") != std::string::npos);
+    CHECK(quiet.Output.find("still running (10 s)") < quiet.Output.find("Crash: unhandled exception"));
 }
 
 TEST_CASE("openera reports its version", "[launcher]")

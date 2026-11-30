@@ -17,6 +17,7 @@ add_executable(OpenEraTests
     AssertTests.cpp
     ByteReaderTests.cpp
     ConfigTests.cpp
+    CrashReportingTests.cpp
     CrtFileTests.cpp
     ExceptionTests.cpp
     FileMemoryShimTests.cpp
@@ -31,6 +32,9 @@ add_executable(OpenEraTests
     LoggerTests.cpp
     ModuleManagerTests.cpp
     PeReaderTests.cpp
+    PhysicalMemoryTests.cpp
+    RangeAllocatorTests.cpp
+    RunReportTests.cpp
     ProcessImageTests.cpp
     ShimModuleTests.cpp
     StubRegistryTests.cpp
@@ -38,6 +42,7 @@ add_executable(OpenEraTests
     TimeSyncTests.cpp
     TitleFileSystemTests.cpp
     TitleLauncherTests.cpp
+    UnifiedMemoryTests.cpp
     XmlTests.cpp
     XvdReaderTests.cpp)
 

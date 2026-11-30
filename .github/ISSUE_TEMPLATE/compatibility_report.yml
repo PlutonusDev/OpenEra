@@ -51,26 +51,26 @@ body:
   - type: markdown
     attributes:
       value: |
-        ### Getting a log file
+        ### Finding your logs
 
-        OpenEra writes its log to a file when you pass `--log-file`:
+        Every `openera run` saves a report folder. OpenEra prints its path when the run starts and ends. To find it yourself:
 
-        ```
-        openera run <title folder> --log-file openera.log
-        ```
+        1. Press **Win + R**, enter `%LOCALAPPDATA%\OpenEra\Titles` and press **Enter**.
+        2. Open the folder named after the title (its identity in `MicrosoftGame.config`), then **Reports**.
+        3. Open the newest folder. Folder names are the run's start time in UTC. It holds `openera.log` and `summary.txt`.
 
-        That saves `openera.log` in the folder you ran it from. Let the title run as far as it gets, then close it, so OpenEra can add the unimplemented-call summary at the end.
+        Both are kept even if the title crashes or hangs, or you close OpenEra early.
   - type: textarea
     id: log
     attributes:
       label: Log file
-      description: Attach the `openera.log` you saved with `--log-file`. Drag it into this box, or click the bar under the box to choose it.
+      description: Attach `openera.log` from the report folder. Drag it into this box, or click the bar under the box to choose it.
       placeholder: Drop openera.log here.
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Logs
-      description: Optionally, paste the most relevant part here, such as the unimplemented-call summary at the end of the log.
+      label: Report summary
+      description: Paste the contents of `summary.txt` from the same folder.
       render: text

@@ -124,6 +124,17 @@ While it runs, the title sees itself as the process: `GetModuleFileName`, `GetCo
 
 `run` starts the Xbox Series X|S executable by default; `--exe <Id>` picks another one from the config, and `--no-start` only loads and links it. `--gpu` picks the GPU: by default OpenEra puts the NVIDIA or AMD GPU in front of the title (on hybrid laptops too), and `--gpu nvidia|amd|intel|<index>` overrides that. Logging is set with `--log-level` (`trace`, `info`, `warn` or `error`) and `--log-file <path>`, and `--log-window` shows the log in its own window, coloured by level, that stays open after the title ends. Run `openera --help` for the full list.
 
+#### Reports
+
+Every `run` keeps a report in `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Reports\<time>\`. OpenEra prints the folder at the start and end of the run.
+
+- **`openera.log`:** the whole log.
+- **`summary.txt`:** the title, OpenEra's version and the unimplemented calls the title made.
+
+Both are written as the title runs, so they survive a crash, a hang you end yourself, or closing OpenEra early. The summary's status line says how the run ended. If the title crashed, it gives the exception and where it happened, such as `crashed: 0xC0000005 (access violation reading 0x0) at game.exe+0x1a2b`. If it still says `running`, OpenEra itself was killed or crashed.
+
+The log names each start-up step as it begins: TLS callbacks, `DllMain` calls and the entry point. While a title runs it adds a "still running" line at 10, 30 and 60 seconds, then every 5 minutes. So a log that stops shows where. The newest 10 reports per title are kept. Attach both files to a [compatibility report](https://github.com/PlutonusDev/OpenEra/issues/new?template=compatibility_report.yml).
+
 #### Settings
 
 Every option is also a setting, so you don't have to repeat it. Settings come from, in order (later ones win):
