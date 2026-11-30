@@ -54,6 +54,12 @@ foreach ($line in [IO.File]::ReadAllLines((Resolve-Path $Log)))
         $kind = $match.Groups[1].Value
         $module = $match.Groups[2].Value
         $symbol = $match.Groups[3].Value
+        # Recording stand-ins log their methods as kind::method (or by kind alone), which aren't exported
+        # functions; their slots are tracked in the issues that map them.
+        if ($symbol.Contains('::') -or $symbol -cmatch '^[a-z]')
+        {
+            continue
+        }
         $id = '{0}!{1}' -f (Get-ModuleKey $module), $symbol
         if (-not $seen.Contains($id))
         {
