@@ -470,7 +470,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `D3D12XboxCreateDevice` | 🟡 Partial | #104, #147, #156 |
+| `D3D12XboxCreateDevice` | 🟡 Partial | #104, #147, #156, #162 |
 
 </details>
 
@@ -478,8 +478,8 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `XGComputeOptimalSwizzleMode` | ⬜ Missing | #147, #156 |
-| `XGCreateTexture2DComputer` | ⬜ Missing | #147, #156 |
+| `XGComputeOptimalSwizzleMode` | ⬜ Missing | #147, #156, #162 |
+| `XGCreateTexture2DComputer` | ⬜ Missing | #147, #156, #162 |
 
 </details>
 
@@ -489,19 +489,19 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `XMemAlloc` | ⬜ Missing | #104, #147, #156 |
-| `XMemMakeTag` | ⬜ Missing | #104, #147, #156 |
+| `XMemAlloc` | ⬜ Missing | #104, #147, #156, #162 |
+| `XMemMakeTag` | ⬜ Missing | #104, #147, #156, #162 |
 | `XMemVirtualAlloc` | ✅ Implemented | #104, #147, #156 |
-| `XMemGetPhysicalMemoryLayout` | ⬜ Missing | #104, #147, #156 |
+| `XMemGetPhysicalMemoryLayout` | ⬜ Missing | #104, #147, #156, #162 |
 | `XMemAllocatePhysicalPages` | ✅ Implemented | #104, #147, #156 |
-| `XMemGetWorkingSetStatistics` | ⬜ Missing | #104, #147, #156 |
-| `XMemCreateWin32Heap` | ⬜ Missing | #104, #147, #156 |
+| `XMemGetWorkingSetStatistics` | ⬜ Missing | #104, #147, #156, #162 |
+| `XMemCreateWin32Heap` | ⬜ Missing | #104, #147, #156, #162 |
 | `XMemFreePhysicalPages` | ✅ Implemented | #156 |
 | `XMemMapPhysicalPages` | ✅ Implemented | #156 |
 | `XMemMapPhysicalPagesScatter` | ✅ Implemented | #156 |
 | `XMemGetWriteWatch` | ✅ Implemented | #156 |
 | `XMemResetWriteWatch` | ✅ Implemented | #156 |
-| `XMemVirtualQuery` | ⬜ Missing | #156 |
+| `XMemVirtualQuery` | ⬜ Missing | #156, #162 |
 
 </details>
 
@@ -511,7 +511,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `ApuCreateHeap` | ⬜ Missing | #104, #147, #156 |
+| `ApuCreateHeap` | ⬜ Missing | #104, #147, #156, #162 |
 | `ApuHeapGetState` | ⬜ Missing | #104 |
 | `ApuAlloc` | ⬜ Missing | #104 |
 | `ApuMapVirtualAddress` | ⬜ Missing | #104 |
@@ -526,7 +526,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `DStorageGetFactory` | ⬜ Missing | #104, #147, #156 |
+| `DStorageGetFactory` | ⬜ Missing | #104, #147, #156, #162 |
 
 </details>
 
@@ -536,7 +536,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `XFrontPanelIsSupported` | ⬜ Missing | #104, #147, #156 |
+| `XFrontPanelIsSupported` | ⬜ Missing | #104, #147, #156, #162 |
 
 </details>
 
@@ -546,7 +546,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `PIXReportCounter` | ⬜ Missing | #147, #156 |
+| `PIXReportCounter` | ⬜ Missing | #147, #156, #162 |
 
 </details>
 <!-- gdkx-matrix:end -->
