@@ -564,3 +564,39 @@ TEST_CASE("Console footprints and pipeline streams forward to the desktop", "[gr
     CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
+
+TEST_CASE("d3d12_xs configures virtual memory and serializes root signatures", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+
+    // A zeroed 32-byte description with a count at offset 4 is accepted and recorded.
+    using Configure = HRESULT WINAPI(const void*);
+    auto* const configure = Shim<Configure>(shims, "d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX");
+    REQUIRE(configure != nullptr);
+    std::array<uint32_t, 8> description{};
+    description.at(1) = 0x22;
+    CHECK(configure(description.data()) == S_OK);
+    CHECK(configure(nullptr) == E_POINTER);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX") ==
+          1);
+
+    // Serializing goes to the desktop export.
+    using Serialize = HRESULT WINAPI(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+    auto* const serialize = Shim<Serialize>(shims, "d3d12_xs.dll", "D3D12SerializeVersionedRootSignature");
+    REQUIRE(serialize != nullptr);
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC signature{
+        .Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
+        .Desc_1_1 = {.NumParameters = 0,
+                     .pParameters = nullptr,
+                     .NumStaticSamplers = 0,
+                     .pStaticSamplers = nullptr,
+                     .Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}};
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3DBlob> error;
+    REQUIRE(serialize(&signature, &blob, &error) == S_OK);
+    REQUIRE(blob);
+    CHECK(blob->GetBufferSize() > 0);
+}

@@ -2277,12 +2277,56 @@ HRESULT WINAPI D3D12XboxCreateDeviceShim(IUnknown* /*adapter*/, const void* /*pa
                                               return Kernel::kHResultOk;
                                           }));
 }
+
+// Observed as the first call a title makes: one pointer to a 32-byte description it zeroes, with a
+// 32-bit count at offset 4, and only the sign of the result checked. Unified memory already manages the
+// address space, so the description is accepted and recorded. Formatting the note may throw; it's caught.
+[[gsl::suppress("f.6")]] HRESULT WINAPI D3D12ConfigureVirtualMemoryXShim(const void* description) noexcept
+{
+    if (description == nullptr)
+    {
+        return E_POINTER;
+    }
+    std::array<uint32_t, 8> fields{};
+    std::memcpy(fields.data(), description, sizeof(fields));
+    try
+    {
+        RecordArguments("D3D12ConfigureVirtualMemoryX", std::format("accepted; {:#x} at offset 4", fields.at(1)));
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    return S_OK;
+}
+
+// The desktop export of the same name, which the console one shares. Formatting the note may throw; it's
+// caught.
+[[gsl::suppress("f.6")]] HRESULT WINAPI D3D12SerializeVersionedRootSignatureShim(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc, ID3DBlob** blob, ID3DBlob** error) noexcept
+{
+    const HRESULT result = D3D12SerializeVersionedRootSignature(desc, blob, error);
+    if (FAILED(result))
+    {
+        try
+        {
+            RecordArguments("D3D12SerializeVersionedRootSignature",
+                            std::format("{:#x} from the desktop", std::bit_cast<uint32_t>(result)));
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+    }
+    return result;
+}
 } // namespace
 
 bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* stubs)
 {
     Stubs().store(stubs);
     UnifiedMemory::Instance().SetDeviceFactory(&CreateDesktopDevice);
-    return module.Export("D3D12XboxCreateDevice", Kernel::ToShimProc(&D3D12XboxCreateDeviceShim));
+    return module.Export("D3D12XboxCreateDevice", Kernel::ToShimProc(&D3D12XboxCreateDeviceShim)) &&
+           module.Export("D3D12ConfigureVirtualMemoryX", Kernel::ToShimProc(&D3D12ConfigureVirtualMemoryXShim)) &&
+           module.Export("D3D12SerializeVersionedRootSignature",
+                         Kernel::ToShimProc(&D3D12SerializeVersionedRootSignatureShim));
 }
 } // namespace OpenEra::Graphics
