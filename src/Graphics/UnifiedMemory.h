@@ -37,10 +37,10 @@ enum class MemoryPool : uint8_t
 // D3D12 heap. Blocks larger than an arena shares get one of their own.
 // - Mapped arenas are D3D12 heaps the CPU maps, and a block is part of the mapping: CPU-cached heaps
 //   for system memory, GPU upload heaps for video memory.
-// - Section arenas are pagefile sections, each opened once as a D3D12 heap. A block is a CPU view of
-//   part of a section, placed wherever the title needs it (a fixed address or an address limit), and
-//   the kernel keeps the pages alive for as long as the GPU heap exists. They're also used before
-//   there's a device, and for system memory on GPUs without CPU-cached heaps.
+// - Page arenas are the process's own pages, each arena opened once as a D3D12 heap. A block is part
+//   of them, so blocks that need an address of their own (a fixed address or an address limit) get
+//   pages of their own there. They're also used before there's a device, and for system memory on
+//   GPUs without CPU-cached heaps.
 class UnifiedMemory
 {
 public:
@@ -50,7 +50,7 @@ public:
     static constexpr uint64_t kArenaBytes = uint64_t{64} << 20;
     static constexpr uint64_t kLargestShared = uint64_t{16} << 20;
     // CPU-visible heaps must be smaller than 4 GiB on some GPUs (#155); larger blocks are made of
-    // sections of kSpanPart bytes.
+    // parts of kSpanPart bytes.
     static constexpr uint64_t kLargestHeap = (uint64_t{4} << 30) - (uint64_t{1} << 16);
     static constexpr uint64_t kSpanPart = uint64_t{2} << 30;
 
@@ -132,12 +132,17 @@ private:
     };
 
     ID3D12Device* DeviceLocked();
-    void* AllocateViewed(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
+    void* AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
     void* AllocateSpanning(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
     void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool);
-    Arena* NewSectionArena(uint64_t size, bool dedicated);
+    struct PagesFreer
+    {
+        void operator()(void* pages) const noexcept;
+    };
+    using UniquePages = std::unique_ptr<void, PagesFreer>;
+    Arena* NewPageArena(UniquePages pages, uint64_t size, bool dedicated);
     Arena* NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated);
-    bool OpenSection(Arena& arena);
+    bool OpenPages(Arena& arena);
     bool Back(Arena& arena, D3D12_RESOURCE_FLAGS flags);
     bool MapBlock(const Block& block);
     void UnmapBlock(const Block& block);
@@ -164,8 +169,8 @@ private:
     uint64_t m_maxBuffer = uint64_t{1} << 36;
     bool m_configured = false;
     bool m_videoPool = false;
-    // Sections can be opened as heaps here, and CPU-cached heaps can be made.
-    bool m_sections = true;
+    // The process's own pages can be opened as heaps here, and CPU-cached heaps can be made.
+    bool m_pageHeaps = true;
     bool m_cachedHeaps = true;
     uint64_t m_spanPart = kSpanPart;
 };

@@ -365,7 +365,13 @@ TEST_CASE("Unified memory honours address limits, fixed addresses and alignment"
     CHECK(std::bit_cast<uint64_t>(aligned) % k2M == 0);
 
     CHECK(memory.Free(low, 0, MEM_RELEASE, result));
+    // Freed, a fixed address can be had again, zeroed.
+    std::memset(fixed, 0x5A, k64K);
     CHECK(memory.Free(fixed, 0, MEM_RELEASE, result));
+    auto* const again = static_cast<uint8_t*>(memory.Allocate(std::bit_cast<void*>(at), k64K, k64K, 0, false));
+    REQUIRE(std::bit_cast<uint64_t>(again) == at);
+    CHECK(again[0x10] == 0);
+    CHECK(memory.Free(again, 0, MEM_RELEASE, result));
     CHECK(memory.Free(aligned, 0, MEM_RELEASE, result));
     CHECK(memory.Stats().Allocations == 0);
 }

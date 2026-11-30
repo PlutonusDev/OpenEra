@@ -62,39 +62,21 @@ constexpr D3D12_HEAP_PROPERTIES HeapProperties(D3D12_HEAP_TYPE type, D3D12_CPU_P
             .VisibleNodeMask = 0};
 }
 
-// The placeholder and view functions (Windows 10 1803+), looked up so older systems still load;
-// without them, system memory arenas are mapped heaps.
+// VirtualAlloc2 (Windows 10 1803+), looked up so older systems still load; without it, system memory
+// arenas are mapped heaps.
 using VirtualAlloc2Function = PVOID WINAPI(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
-using MapViewOfFile3Function = PVOID WINAPI(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
-                                            MEM_EXTENDED_PARAMETER*, ULONG);
-using UnmapViewOfFile2Function = BOOL WINAPI(HANDLE, PVOID, ULONG);
 
-struct ViewFunctions
-{
-    VirtualAlloc2Function* VirtualAlloc2 = nullptr;
-    MapViewOfFile3Function* MapViewOfFile3 = nullptr;
-    UnmapViewOfFile2Function* UnmapViewOfFile2 = nullptr;
-
-    [[nodiscard]] bool Available() const noexcept
-    {
-        return VirtualAlloc2 != nullptr && MapViewOfFile3 != nullptr && UnmapViewOfFile2 != nullptr;
-    }
-};
-
-template <typename Function>
-Function* FindKernelBase(const char* name) noexcept
+VirtualAlloc2Function* FindVirtualAlloc2() noexcept
 {
     const HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
-    auto* const proc = kernelBase == nullptr ? nullptr : GetProcAddress(kernelBase, name);
-    return std::bit_cast<Function*>(std::bit_cast<uintptr_t>(proc));
+    auto* const proc = kernelBase == nullptr ? nullptr : GetProcAddress(kernelBase, "VirtualAlloc2");
+    return std::bit_cast<VirtualAlloc2Function*>(std::bit_cast<uintptr_t>(proc));
 }
 
-const ViewFunctions& Views() noexcept
+VirtualAlloc2Function* VirtualAlloc2Proc() noexcept
 {
-    static const ViewFunctions kViews{.VirtualAlloc2 = FindKernelBase<VirtualAlloc2Function>("VirtualAlloc2"),
-                                      .MapViewOfFile3 = FindKernelBase<MapViewOfFile3Function>("MapViewOfFile3"),
-                                      .UnmapViewOfFile2 = FindKernelBase<UnmapViewOfFile2Function>("UnmapViewOfFile2")};
-    return kViews;
+    static VirtualAlloc2Function* const kProc = FindVirtualAlloc2();
+    return kProc;
 }
 
 // VirtualAlloc2 with an address at `address`, or anywhere aligned to `alignment` and ending below
@@ -109,22 +91,23 @@ const ViewFunctions& Views() noexcept
     parameter.Type = MemExtendedParameterAddressRequirements;
     parameter.Pointer = &requirements;
     const bool placed = address == nullptr && (requirements.Alignment != 0 || limit != 0);
-    return Views().VirtualAlloc2(GetCurrentProcess(), address, size, type, protection, placed ? &parameter : nullptr,
-                                 placed ? 1 : 0);
+    return VirtualAlloc2Proc()(GetCurrentProcess(), address, size, type, protection, placed ? &parameter : nullptr,
+                               placed ? 1 : 0);
 }
 
-struct HandleCloser
-{
-    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
-};
-using UniqueHandle = std::unique_ptr<void, HandleCloser>;
 } // namespace
+
+void UnifiedMemory::PagesFreer::operator()(void* pages) const noexcept
+{
+    VirtualFree(pages, 0, MEM_RELEASE);
+}
 
 struct UnifiedMemory::Arena
 {
+    // Pages of the process's own, opened as a heap; otherwise a heap the CPU maps. Either way at Mapped.
+    // Declared first, so the pages outlive the heap.
+    UniquePages Pages;
     MemoryPool Pool = MemoryPool::System;
-    // A pagefile section the blocks are views of; otherwise a heap the CPU maps, at Mapped.
-    UniqueHandle Section;
     uint64_t Mapped = 0;
     uint64_t Size = 0;
     bool Dedicated = false; // Holds one block, and goes with it.
@@ -133,7 +116,7 @@ struct UnifiedMemory::Arena
     // Buffers over the whole heap, each Piece bytes but the last.
     std::vector<ComPtr<ID3D12Resource>> Backing;
     uint64_t Piece = 0;
-    // Offsets (sections) or addresses (mapped heaps) free for blocks.
+    // Addresses free for blocks.
     Core::RangeAllocator Free;
     // Offsets from here up have never been handed out, so they're still zero.
     uint64_t HighWater = 0;
@@ -154,7 +137,7 @@ UnifiedMemory::UnifiedMemory(uint64_t spanPart)
 {
 }
 
-// Releasing COM objects and unmapping views doesn't throw.
+// Releasing COM objects and freeing pages doesn't throw.
 [[gsl::suppress("f.6")]] UnifiedMemory::~UnifiedMemory()
 {
     try
@@ -198,7 +181,7 @@ bool UnifiedMemory::AttachDevice(ID3D12Device& device)
     return true;
 }
 
-// The device, created if there's none; on first use, its abilities are read and the sections made
+// The device, created if there's none; on first use, its abilities are read and the pages allocated
 // before it are opened for it. Called with the lock held.
 ID3D12Device* UnifiedMemory::DeviceLocked()
 {
@@ -240,22 +223,22 @@ ID3D12Device* UnifiedMemory::DeviceLocked()
         std::ignore = factory->EnumAdapterByLuid(device.GetAdapterLuid(), IID_PPV_ARGS(&m_adapter));
     }
     ComPtr<ID3D12Device3> device3;
-    m_sections = m_sections && Views().Available() && SUCCEEDED(m_device.As(&device3));
+    m_pageHeaps = m_pageHeaps && VirtualAlloc2Proc() != nullptr && SUCCEEDED(m_device.As(&device3));
     Core::LogInfo("Unified memory: {}; write-combined memory in {}",
                   uma ? "the GPU shares system memory" : "system memory shared with the GPU over the bus",
                   m_videoPool ? "video memory (resizable BAR)" : "system memory too");
 
-    // Sections made before the device are opened for it now.
+    // Pages allocated before the device are opened for it now.
     for (const auto& arena : m_arenas)
     {
-        if (arena->Section && !arena->Heap && !OpenSection(*arena))
+        if (arena->Pages && !arena->Heap && !OpenPages(*arena))
         {
             ReportPartial("XMemVirtualAlloc GPU-visible", "memory the GPU couldn't open; plain memory");
         }
     }
     for (const auto& [title, block] : m_blocks)
     {
-        if (block.Home != nullptr && block.Home->Section && block.Home->Heap)
+        if (block.Home != nullptr && block.Home->Pages && block.Home->Heap)
         {
             std::ignore = MapBlock(block);
         }
@@ -278,7 +261,7 @@ void* UnifiedMemory::Allocate(void* address, uint64_t size, uint64_t alignment, 
         const uint64_t bytes = RoundUp(size, kPage);
         const uint64_t aligned = std::max(alignment, kPage);
         std::ignore = DeviceLocked();
-        m_sections = m_sections && Views().Available();
+        m_pageHeaps = m_pageHeaps && VirtualAlloc2Proc() != nullptr;
         void* memory = nullptr;
         // A mapping goes wherever D3D12 puts it, so only blocks that may go anywhere can be in one.
         const bool anywhere = address == nullptr && limit == 0;
@@ -286,17 +269,17 @@ void* UnifiedMemory::Allocate(void* address, uint64_t size, uint64_t alignment, 
         {
             memory = AllocateMapped(bytes, aligned, MemoryPool::Video);
         }
-        // CPU-cached heaps give the GPU about twice the read bandwidth of a section, so sections are
-        // only for blocks that need an address of their own, or come before the device.
+        // CPU-cached heaps give the GPU about twice the read bandwidth of the process's own pages, so
+        // those are only for blocks that need an address of their own, or come before the device.
         if (memory == nullptr && m_cachedHeaps && anywhere && m_device)
         {
             memory = AllocateMapped(bytes, aligned, MemoryPool::System);
         }
-        if (memory == nullptr && m_sections)
+        if (memory == nullptr && m_pageHeaps)
         {
-            memory = AllocateViewed(address, bytes, aligned, limit);
+            memory = AllocatePages(address, bytes, aligned, limit);
         }
-        if (memory == nullptr && !m_sections && !m_cachedHeaps && Views().VirtualAlloc2 != nullptr)
+        if (memory == nullptr && !m_pageHeaps && !m_cachedHeaps && VirtualAlloc2Proc() != nullptr)
         {
             ReportPartial("XMemVirtualAlloc GPU-visible", "no memory both the CPU and GPU see here; plain memory");
             return AllocateAt(address, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, aligned, limit);
@@ -316,26 +299,21 @@ void* UnifiedMemory::Allocate(void* address, uint64_t size, uint64_t alignment, 
     }
 }
 
-UnifiedMemory::Arena* UnifiedMemory::NewSectionArena(uint64_t size, bool dedicated)
+// An arena of the process's own pages, opened as a heap once there's a device. Null if this GPU can't
+// open them; the pages go with it.
+UnifiedMemory::Arena* UnifiedMemory::NewPageArena(UniquePages pages, uint64_t size, bool dedicated)
 {
-    // The size goes in as its high and low halves.
-    const auto halves = std::bit_cast<std::array<DWORD, 2>>(size);
-    UniqueHandle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, halves.back(),
-                                            halves.front(), nullptr));
-    if (!section)
-    {
-        return nullptr;
-    }
     auto arena = std::make_unique<Arena>();
-    arena->Section = std::move(section);
+    arena->Mapped = std::bit_cast<uint64_t>(pages.get());
+    arena->Pages = std::move(pages);
     arena->Size = size;
     arena->Dedicated = dedicated;
-    arena->Free = Core::RangeAllocator(0, size);
-    if (m_device && !OpenSection(*arena))
+    arena->Free = Core::RangeAllocator(arena->Mapped, size);
+    if (m_device && !OpenPages(*arena))
     {
         if (m_arenas.empty())
         {
-            m_sections = false; // This GPU can't open sections: system memory arenas are mapped heaps.
+            m_pageHeaps = false; // This GPU can't open them: system memory arenas are mapped heaps.
             return nullptr;
         }
         ReportPartial("XMemVirtualAlloc GPU-visible", "memory the GPU couldn't open; plain memory");
@@ -343,12 +321,21 @@ UnifiedMemory::Arena* UnifiedMemory::NewSectionArena(uint64_t size, bool dedicat
     return m_arenas.emplace_back(std::move(arena)).get();
 }
 
-bool UnifiedMemory::OpenSection(Arena& arena)
+// Pages opened with OpenExistingHeapFromFileMapping (a pagefile section) keep their commit charge
+// after the process exits, so arenas are the process's own pages, opened by address.
+bool UnifiedMemory::OpenPages(Arena& arena)
 {
     ComPtr<ID3D12Device3> device;
-    if (FAILED(m_device.As(&device)) ||
-        FAILED(device->OpenExistingHeapFromFileMapping(arena.Section.get(), IID_PPV_ARGS(&arena.Heap))))
+    HRESULT opened = m_device.As(&device);
+    if (SUCCEEDED(opened))
     {
+        opened = device->OpenExistingHeapFromAddress(arena.Pages.get(), IID_PPV_ARGS(&arena.Heap));
+    }
+    if (FAILED(opened))
+    {
+        // The GPU locks the pages, which can fail while physical memory is short.
+        Core::LogWarn("Unified memory: the GPU couldn't open {} MiB at {:#x}: {:#010x}", arena.Size >> 20, arena.Mapped,
+                      static_cast<uint32_t>(opened));
         arena.Heap.Reset();
         return false;
     }
@@ -390,13 +377,11 @@ bool UnifiedMemory::Back(Arena& arena, D3D12_RESOURCE_FLAGS flags)
     return false;
 }
 
-// A block that's a view of a section: carved out of a shared arena when it's small, or a section of
-// its own, and mapped into a placeholder where the title needs it.
 // A block larger than one heap can be: D3D12 refuses CPU-visible heaps of 4 GiB or more on some GPUs
-// (#155). It's sections of m_spanPart bytes each, opened as heaps of their own, with their views side by
-// side in one placeholder: one CPU range for the title, one GPU buffer per part. Each part is a block
-// of its own, tagged with the whole block's address, so placed resources and GPU addresses resolve part
-// by part.
+// (#155). One placeholder is split into parts of m_spanPart bytes, each replaced with pages of its own
+// and opened as a heap of its own: one CPU range for the title, one GPU buffer per part. Each part is a
+// block of its own, tagged with the whole block's address, so placed resources and GPU addresses
+// resolve part by part.
 void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t alignment, uint64_t limit)
 {
     void* const placeholder =
@@ -418,7 +403,9 @@ void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t ali
             error = GetLastError();
             break;
         }
-        Arena* const arena = NewSectionArena(part, true);
+        UniquePages pages(
+            AllocateAt(at, part, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, 0, 0));
+        Arena* const arena = pages ? NewPageArena(std::move(pages), part, true) : nullptr;
         if (arena == nullptr)
         {
             error = GetLastError() == ERROR_SUCCESS ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
@@ -426,13 +413,6 @@ void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t ali
         }
         arena->Spanning = true;
         std::ignore = arena->Free.Allocate(part, kPage);
-        if (Views().MapViewOfFile3(arena->Section.get(), GetCurrentProcess(), at, 0, part, MEM_REPLACE_PLACEHOLDER,
-                                   PAGE_READWRITE, nullptr, 0) == nullptr)
-        {
-            error = GetLastError();
-            DestroyArena(arena);
-            break;
-        }
         arena->HighWater = part;
         ++arena->Blocks;
         parts.push_back(Block{.Title = base + done, .Size = part, .Home = arena, .Offset = 0, .Group = base});
@@ -440,14 +420,24 @@ void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t ali
     }
     if (error != ERROR_SUCCESS)
     {
-        // Back to one placeholder, then freed.
         for (const Block& part : parts)
         {
-            Views().UnmapViewOfFile2(GetCurrentProcess(), std::bit_cast<void*>(part.Title), MEM_PRESERVE_PLACEHOLDER);
             DestroyArena(part.Home);
         }
-        VirtualFree(placeholder, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
-        VirtualFree(placeholder, 0, MEM_RELEASE);
+        // What's left of the placeholder, in up to two pieces.
+        for (uint64_t at = base; at < base + size;)
+        {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(std::bit_cast<void*>(at), &info, sizeof(info)) == 0)
+            {
+                break;
+            }
+            if (info.State == MEM_RESERVE)
+            {
+                VirtualFree(info.AllocationBase, 0, MEM_RELEASE);
+            }
+            at = std::bit_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+        }
         SetLastError(error);
         return nullptr;
     }
@@ -462,20 +452,37 @@ void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t ali
     return placeholder;
 }
 
-void* UnifiedMemory::AllocateViewed(void* address, uint64_t size, uint64_t alignment, uint64_t limit)
+// A block of the process's own pages: carved out of a shared arena when it's small and may go anywhere
+// below `limit`, or pages of its own, at `address` if it's given.
+void* UnifiedMemory::AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit)
 {
+    // An empty arena kept for reuse may hold the address the title wants back.
+    const auto wanted = std::bit_cast<uint64_t>(address);
+    for (size_t index = m_arenas.size(); address != nullptr && index-- != 0;)
+    {
+        Arena* const empty = m_arenas.at(index).get();
+        if (empty->Pages && empty->Blocks == 0 && empty->Mapped < wanted + size && wanted < empty->Mapped + empty->Size)
+        {
+            DestroyArena(empty);
+        }
+    }
     if (size > m_spanPart)
     {
         return AllocateSpanning(address, size, alignment, limit);
     }
     Arena* arena = nullptr;
-    std::optional<uint64_t> offset;
+    std::optional<uint64_t> title;
     for (const auto& candidate : m_arenas)
     {
-        if (candidate->Section && !candidate->Dedicated && candidate->Free.LargestFree() >= size)
+        if (address != nullptr)
         {
-            offset = candidate->Free.Allocate(size, kPage);
-            if (offset)
+            break;
+        }
+        if (candidate->Pages && !candidate->Dedicated && candidate->Free.LargestFree() >= size &&
+            (limit == 0 || candidate->Mapped + candidate->Size <= limit))
+        {
+            title = candidate->Free.Allocate(size, alignment);
+            if (title)
             {
                 arena = candidate.get();
                 break;
@@ -484,46 +491,31 @@ void* UnifiedMemory::AllocateViewed(void* address, uint64_t size, uint64_t align
     }
     if (arena == nullptr)
     {
-        const bool dedicated = size > kLargestShared;
-        arena = NewSectionArena(dedicated ? size : kArenaBytes, dedicated);
-        if (arena == nullptr)
+        // A shared arena made for a block with a limit is below it too, for the next ones.
+        const bool dedicated = address != nullptr || size > kLargestShared;
+        const uint64_t bytes = dedicated ? size : kArenaBytes;
+        UniquePages pages(AllocateAt(address, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, alignment, limit));
+        arena = pages ? NewPageArena(std::move(pages), bytes, dedicated) : nullptr;
+        title = arena == nullptr ? std::nullopt : arena->Free.Allocate(size, alignment);
+        if (!title)
         {
+            if (arena != nullptr)
+            {
+                DestroyArena(arena);
+            }
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
-        offset = arena->Free.Allocate(size, kPage);
     }
-
-    void* const placeholder =
-        AllocateAt(address, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, alignment, limit);
-    void* const view = placeholder == nullptr
-                           ? nullptr
-                           : Views().MapViewOfFile3(arena->Section.get(), GetCurrentProcess(), placeholder, *offset,
-                                                    size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
-    if (view == nullptr)
-    {
-        const DWORD error = GetLastError();
-        if (placeholder != nullptr)
-        {
-            VirtualFree(placeholder, 0, MEM_RELEASE);
-        }
-        std::ignore = arena->Free.Free(*offset, size);
-        if (arena->Blocks == 0 && arena->Dedicated)
-        {
-            DestroyArena(arena);
-        }
-        SetLastError(error);
-        return nullptr;
-    }
-    ZeroReused(*arena, *offset, size, view);
-    const Block block{
-        .Title = std::bit_cast<uint64_t>(view), .Size = size, .Home = arena, .Offset = *offset, .Group = 0};
+    const Block block{.Title = *title, .Size = size, .Home = arena, .Offset = *title - arena->Mapped, .Group = 0};
+    ZeroReused(*arena, block.Offset, size, std::bit_cast<void*>(block.Title));
     if (arena->Heap && !MapBlock(block))
     {
         ReportPartial("XMemVirtualAlloc GPU-visible", "an address the GPU couldn't map; plain memory");
     }
     ++arena->Blocks;
     m_blocks.emplace(block.Title, block);
-    return view;
+    return std::bit_cast<void*>(block.Title);
 }
 
 UnifiedMemory::Arena* UnifiedMemory::NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated)
@@ -552,7 +544,7 @@ UnifiedMemory::Arena* UnifiedMemory::NewMappedArena(uint64_t size, MemoryPool po
     if (const HRESULT created = m_device->CreateHeap(&heapDesc, IID_PPV_ARGS(&arena->Heap));
         created == E_INVALIDARG && pool == MemoryPool::System)
     {
-        m_cachedHeaps = false; // No CPU-cached heaps on this GPU: system memory is sections only.
+        m_cachedHeaps = false; // No CPU-cached heaps on this GPU: system memory is page arenas only.
         return nullptr;
     }
     if (!arena->Heap ||
@@ -584,7 +576,7 @@ void* UnifiedMemory::AllocateMapped(uint64_t size, uint64_t alignment, MemoryPoo
     };
     for (const auto& candidate : m_arenas)
     {
-        if (!candidate->Section && candidate->Pool == pool && !candidate->Dedicated && carve(candidate.get()))
+        if (!candidate->Pages && candidate->Pool == pool && !candidate->Dedicated && carve(candidate.get()))
         {
             break;
         }
@@ -769,15 +761,7 @@ void UnifiedMemory::Release(Block block)
         return;
     }
     Arena* const arena = block.Home;
-    if (arena->Section)
-    {
-        Views().UnmapViewOfFile2(GetCurrentProcess(), std::bit_cast<void*>(block.Title), 0);
-        std::ignore = arena->Free.Free(block.Offset, block.Size);
-    }
-    else
-    {
-        std::ignore = arena->Free.Free(block.Title, block.Size);
-    }
+    std::ignore = arena->Free.Free(block.Title, block.Size);
     if (--arena->Blocks != 0)
     {
         return;
@@ -795,7 +779,7 @@ void UnifiedMemory::Release(Block block)
     for (const auto& other : m_arenas)
     {
         if (other.get() != arena && other->Blocks == 0 && other->Pool == arena->Pool &&
-            (other->Section != nullptr) == (arena->Section != nullptr))
+            (other->Pages != nullptr) == (arena->Pages != nullptr))
         {
             spare = other.get();
         }
@@ -812,11 +796,11 @@ void UnifiedMemory::Release(Block block)
     arena->Dedicated = false;
 }
 
-// D3D12 keeps a heap's memory until no resource placed in it is left, and the kernel keeps a
-// section's pages until its heap is gone.
+// D3D12 keeps a heap's memory until no resource placed in it is left; an arena's own pages are freed
+// after its heap.
 void UnifiedMemory::DestroyArena(Arena* arena)
 {
-    if (!arena->Section && !arena->Backing.empty())
+    if (!arena->Pages && !arena->Backing.empty())
     {
         arena->Backing.front()->Unmap(0, nullptr);
     }
@@ -853,7 +837,7 @@ HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE
         const Arena& arena = *block->Home;
         const uint64_t inHeap = block->Offset + inBlock;
         auto placed = desc;
-        if (arena.Section)
+        if (arena.Pages)
         {
             placed.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
         }
