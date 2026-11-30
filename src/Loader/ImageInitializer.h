@@ -49,6 +49,14 @@ public:
     // OpenEraTlsSlot.dll next to the running executable.
     [[nodiscard]] static std::filesystem::path DefaultTlsSlotPath();
 
+    // Moves the running executable's own TLS out of slot 0 so a title's executable can have it, as console
+    // executables reach their TLS through slot 0 directly. Call it before anything holds a thread-local
+    // address, from a static initialiser: optimisers keep those addresses for a thread's lifetime, and one
+    // taken before the move points at the block the title gets. Attaching a title's executable moves it
+    // otherwise. Once per process; false if it can't be moved.
+    static bool FreeTlsSlotZero(const std::filesystem::path& tlsSlot,
+                                const std::filesystem::path& workDirectory) noexcept;
+
 private:
     struct State;
     std::unique_ptr<State> m_state;

@@ -23,6 +23,25 @@
 #include "Core/Logger.h"
 #include "Graphics/AdapterSelection.h"
 #include "Loader/GameConfig.h"
+#include "Loader/ImageInitializer.h"
+
+// A title's executable gets TLS slot 0. OpenEra's own TLS leaves it before main, while nothing holds a
+// thread-local address yet.
+// Runs before main on purpose; the lambda catches everything.
+#pragma warning(suppress : 26426)                             // i.22: it calls a function on purpose.
+[[maybe_unused]] const bool kTlsSlotZeroFreed = []() noexcept // NOLINT(bugprone-throwing-static-initialization)
+{
+    try
+    {
+        return OpenEra::Loader::ImageInitializer::FreeTlsSlotZero(
+            OpenEra::Loader::ImageInitializer::DefaultTlsSlotPath(),
+            std::filesystem::temp_directory_path() / "OpenEra");
+    }
+    catch (...)
+    {
+        return false; // Attaching a title's executable tries again.
+    }
+}();
 
 // Ask hybrid-graphics drivers for the high-performance GPU, as NVIDIA (Optimus
 // rendering policies) and AMD (PowerXpress) document. The drivers look for these
