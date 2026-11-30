@@ -5,9 +5,11 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -936,6 +938,203 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandSignature(const StandIn* self, cons
     }
 }
 
+// device slot 38: GetCopyableFootprints (desktop slot). Observed as (texture description, 0, 7, 0, …) in
+// the shader texture check, for a texture's 7 mips.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE DeviceGetCopyableFootprints(
+    const StandIn* self, const D3D12_RESOURCE_DESC* desc, UINT first, UINT count, UINT64 baseOffset,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, UINT* rows, UINT64* rowBytes, UINT64* totalBytes) noexcept
+{
+    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desc != nullptr)
+    {
+        device->GetCopyableFootprints(desc, first, count, baseOffset, layouts, rows, rowBytes, totalBytes);
+    }
+}
+
+// The size of a pipeline-state stream subobject of each type: its type, then its payload, aligned to a
+// pointer, as the stream format lays them out (Microsoft Learn: D3D12_PIPELINE_STATE_STREAM_DESC).
+template <typename Payload>
+constexpr size_t SubobjectBytes() noexcept
+{
+    constexpr size_t kPayload =
+        ((sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) + alignof(Payload) - 1) / alignof(Payload)) * alignof(Payload);
+    return ((kPayload + sizeof(Payload) + alignof(void*) - 1) / alignof(void*)) * alignof(void*);
+}
+static_assert(SubobjectBytes<ID3D12RootSignature*>() == 16 && SubobjectBytes<UINT>() == 8 &&
+              SubobjectBytes<D3D12_SHADER_BYTECODE>() == 24);
+
+// The console numbers the mesh-shader subobject 24, where the desktop has the amplification shader (its
+// mesh shader is 25): observed as the only shader before the pixel shader in a mesh-only pipeline. Console
+// values from 23 on are otherwise unknown.
+constexpr uint32_t kConsoleMeshShaderSubobject = 24;
+
+// The desktop type of a console subobject type, or nothing for one not observed.
+constexpr std::optional<uint32_t> DesktopSubobjectType(uint32_t type) noexcept
+{
+    if (type == kConsoleMeshShaderSubobject)
+    {
+        return D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+    }
+    if (type >= D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING + 1)
+    {
+        return std::nullopt;
+    }
+    return type;
+}
+
+// The size of the subobject of desktop `type`, or 0 for a type this doesn't know.
+constexpr size_t SubobjectBytes(uint32_t type) noexcept
+{
+    switch (static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(type))
+    {
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+        return SubobjectBytes<ID3D12RootSignature*>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
+        return SubobjectBytes<D3D12_SHADER_BYTECODE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
+        return SubobjectBytes<D3D12_STREAM_OUTPUT_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
+        return SubobjectBytes<D3D12_BLEND_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
+        return SubobjectBytes<UINT>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
+        return SubobjectBytes<D3D12_RASTERIZER_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
+        return SubobjectBytes<D3D12_DEPTH_STENCIL_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
+        return SubobjectBytes<D3D12_INPUT_LAYOUT_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
+        return SubobjectBytes<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
+        return SubobjectBytes<D3D12_PRIMITIVE_TOPOLOGY_TYPE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
+        return SubobjectBytes<D3D12_RT_FORMAT_ARRAY>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
+        return SubobjectBytes<DXGI_FORMAT>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
+        return SubobjectBytes<DXGI_SAMPLE_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
+        return SubobjectBytes<D3D12_CACHED_PIPELINE_STATE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
+        return SubobjectBytes<D3D12_PIPELINE_STATE_FLAGS>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
+        return SubobjectBytes<D3D12_DEPTH_STENCIL_DESC1>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
+        return SubobjectBytes<D3D12_VIEW_INSTANCING_DESC>();
+    default:
+        return 0;
+    }
+}
+
+// device slot 86: the pipeline-stream CreatePipelineState (ID3D12Device2's, desktop 47), reached after a
+// QueryInterface for ID3D12Device2. Observed as (&{0xD0, stream}, the desktop ID3D12PipelineState IID, out)
+// in the mesh-shader check. The stream is copied with its root signature unwrapped and its subobject
+// types made the desktop's; a subobject type this doesn't know is recorded, since the rest of the stream
+// can't be read past it.
+[[gsl::suppress("type.1"), gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE DeviceCreatePipelineState(
+    const StandIn* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** pipeline) noexcept
+{
+    ComPtr<ID3D12Device2> device;
+    auto* const inner = InnerAs<ID3D12Device>(self);
+    if (inner == nullptr || desc == nullptr || desc->pPipelineStateSubobjectStream == nullptr ||
+        FAILED(inner->QueryInterface(IID_PPV_ARGS(&device))))
+    {
+        Record("device::slot086", "no desktop device with pipeline streams, or no description");
+        return E_NOTIMPL;
+    }
+    try
+    {
+        // Pointer-aligned, as the stream is.
+        std::vector<uint64_t> words((desc->SizeInBytes + 7) / 8);
+        std::memcpy(words.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
+        const auto stream = std::as_writable_bytes(std::span(words)).first(desc->SizeInBytes);
+        for (size_t offset = 0; offset + sizeof(uint32_t) <= stream.size();)
+        {
+            uint32_t console = 0;
+            std::memcpy(&console, stream.subspan(offset).data(), sizeof(console));
+            const auto desktopType = DesktopSubobjectType(console);
+            const size_t bytes = desktopType ? SubobjectBytes(*desktopType) : 0;
+            if (bytes == 0 || offset + bytes > stream.size())
+            {
+                Record(std::format("device::CreatePipelineState subobject {}", console), "not a known subobject type");
+                return E_NOTIMPL;
+            }
+            const uint32_t type = *desktopType;
+            std::memcpy(stream.subspan(offset).data(), &type, sizeof(type));
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
+            {
+                void* signature = nullptr;
+                const auto value = stream.subspan(offset + sizeof(void*), sizeof(void*));
+                std::memcpy(static_cast<void*>(&signature), value.data(), sizeof(void*));
+                auto* const desktop = Unwrap<ID3D12RootSignature>(signature);
+                std::memcpy(value.data(), static_cast<const void*>(&desktop), sizeof(void*));
+            }
+            offset += bytes;
+        }
+        const D3D12_PIPELINE_STATE_STREAM_DESC copied{.SizeInBytes = desc->SizeInBytes,
+                                                      .pPipelineStateSubobjectStream = words.data()};
+        return CreateChild<ID3D12PipelineState>(
+            Kind::PipelineState, riid, pipeline, "device::CreatePipelineState",
+            [&](ComPtr<ID3D12PipelineState>& created)
+            {
+                const HRESULT result = device->CreatePipelineState(&copied, IID_PPV_ARGS(&created));
+                if (FAILED(result))
+                {
+                    Record(std::format("device::CreatePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                           "refused by the desktop device");
+                }
+                return result;
+            });
+    }
+    catch (...)
+    {
+        return E_OUTOFMEMORY;
+    }
+}
+
+// device slot 19: CreateUnorderedAccessView (desktop slot). Observed as (texture stand-in, null counter,
+// description, handle) in the shader texture check.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE DeviceCreateUnorderedAccessView(
+    const StandIn* self, void* resource, void* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+    D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    if (auto* const device = InnerAs<ID3D12Device>(self))
+    {
+        device->CreateUnorderedAccessView(Unwrap<ID3D12Resource>(resource), Unwrap<ID3D12Resource>(counter), desc,
+                                          handle);
+    }
+}
+
+// list slot 129: DispatchMesh (ID3D12GraphicsCommandList6's, desktop 79). Observed as (1, 1, 1) in the
+// mesh-shader check, after a QueryInterface on the list for a console interface ID.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListDispatchMesh(const StandIn* self, UINT x, UINT y, UINT z) noexcept
+{
+    ComPtr<ID3D12GraphicsCommandList6> list;
+    if (auto* const inner = InnerAs<ID3D12GraphicsCommandList>(self);
+        inner != nullptr && SUCCEEDED(inner->QueryInterface(IID_PPV_ARGS(&list))))
+    {
+        list->DispatchMesh(x, y, z);
+    }
+}
+
+// list slot 35: SetComputeRootDescriptorTable (desktop 31). Observed as (1, GPU handle) in the shader
+// texture check.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
+ListSetComputeRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->SetComputeRootDescriptorTable(index, handle);
+    }
+}
+
 // fence slot 10: Signal (desktop slot). Observed as (1) in the CPU-side signal check.
 [[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE FenceSignal(const StandIn* self, UINT64 value) noexcept
 {
@@ -1713,6 +1912,9 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(21) = AsSlot(&DeviceCreateDepthStencilView);
         table.at(28) = AsSlot(&DeviceCreateHeap);
         table.at(29) = AsSlot(&DeviceCreatePlacedResource);
+        table.at(38) = AsSlot(&DeviceGetCopyableFootprints);
+        table.at(19) = AsSlot(&DeviceCreateUnorderedAccessView);
+        table.at(86) = AsSlot(&DeviceCreatePipelineState);
         table.at(25) = AsSlot(&DeviceGetResourceAllocationInfo);
         table.at(41) = AsSlot(&DeviceCreateCommandSignature);
         table.at(73) = AsSlot(&DeviceCreateCommandListConsole);
@@ -1737,6 +1939,8 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(51) = AsSlot(&ListClearDepthStencilView);
         table.at(27) = AsSlot(&ListExecuteBundle);
         table.at(86) = AsSlot(&ListCopyResource);
+        table.at(35) = AsSlot(&ListSetComputeRootDescriptorTable);
+        table.at(129) = AsSlot(&ListDispatchMesh);
         table.at(61) = AsSlot(&ListExecuteIndirect);
         table.at(62) = AsSlot(&ListCopyMemory);
         table.at(63) = AsSlot(&ListFillMemory);

@@ -493,3 +493,74 @@ TEST_CASE("Console heaps, placed resources, fences and queue timing forward to t
     }
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
+
+TEST_CASE("Console footprints and pipeline streams forward to the desktop", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    void* queue = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    if (FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(
+            slot(device, 8))(device, &queueDesc, __uuidof(ID3D12CommandQueue), &queue) == E_NOTIMPL)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(queue, 2))(queue) == 0);
+
+    // device 38: a 64x64 texture's seven mips.
+    const D3D12_RESOURCE_DESC texture{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                      .Alignment = 0,
+                                      .Width = 64,
+                                      .Height = 64,
+                                      .DepthOrArraySize = 1,
+                                      .MipLevels = 7,
+                                      .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                                      .SampleDesc = {.Count = 1, .Quality = 0},
+                                      .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                      .Flags = D3D12_RESOURCE_FLAG_NONE};
+    std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 7> layouts{};
+    UINT64 total = 0;
+    using Footprints = void STDMETHODCALLTYPE(void*, const D3D12_RESOURCE_DESC*, UINT, UINT, UINT64,
+                                              D3D12_PLACED_SUBRESOURCE_FOOTPRINT*, UINT*, UINT64*, UINT64*);
+    FromShimProc<Footprints>(slot(device, 38))(device, &texture, 0, 7, 0, layouts.data(), nullptr, nullptr, &total);
+    CHECK(layouts.front().Footprint.Width == 64);
+    CHECK(layouts.back().Footprint.Width == 1);
+    CHECK(total > UINT64{64} * 64 * 4);
+
+    // device 86: a subobject type that isn't known stops the stream; the console's mesh-shader type is
+    // read as the desktop's, so its stream reaches the desktop device (which refuses empty bytecode).
+    struct alignas(void*) Shader
+    {
+        uint32_t Type;
+        D3D12_SHADER_BYTECODE Code;
+    };
+    using CreateStream = HRESULT STDMETHODCALLTYPE(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
+    void* pipeline = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    Shader unknown{.Type = 23, .Code = {}};
+    const D3D12_PIPELINE_STATE_STREAM_DESC unknownStream{.SizeInBytes = sizeof(unknown),
+                                                         .pPipelineStateSubobjectStream = &unknown};
+    CHECK(FromShimProc<CreateStream>(slot(device, 86))(device, &unknownStream, __uuidof(ID3D12PipelineState),
+                                                       &pipeline) == E_NOTIMPL);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::CreatePipelineState subobject 23") == 1);
+    Shader mesh{.Type = 24, .Code = {}};
+    const D3D12_PIPELINE_STATE_STREAM_DESC meshStream{.SizeInBytes = sizeof(mesh),
+                                                      .pPipelineStateSubobjectStream = &mesh};
+    CHECK(FAILED(
+        FromShimProc<CreateStream>(slot(device, 86))(device, &meshStream, __uuidof(ID3D12PipelineState), &pipeline)));
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::CreatePipelineState subobject 24") == 0);
+    CHECK(mesh.Type == 24); // The title's own stream isn't changed.
+
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}
