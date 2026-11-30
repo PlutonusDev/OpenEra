@@ -10,6 +10,7 @@
 
 #include "Core/Logger.h"
 #include "Kernel/ShimGuard.h"
+#include "Kernel/StubRegistry.h"
 #include "Loader/HostModules.h"
 
 namespace OpenEra::Loader
@@ -165,6 +166,16 @@ ResolveError GenerateStubs(BoundImports& bound, const std::vector<PendingStub>& 
     for (size_t index = 0; index < pending.size(); ++index)
     {
         const auto& stub = pending.at(index);
+        // Every unresolved import, called or not: a title can fail before it calls the first one.
+        const auto kind = Kernel::ToString(stub.Entry->Kind);
+        if (stub.Entry->Ordinal)
+        {
+            logger.Trace("Imports: stub {} {}!#{}", kind, stub.Entry->Module, *stub.Entry->Ordinal);
+        }
+        else
+        {
+            logger.Trace("Imports: stub {} {}!{}", kind, stub.Entry->Module, stub.Entry->Symbol);
+        }
         const auto thunk = MakeThunk(std::bit_cast<uint64_t>(stub.Entry), dispatch);
         std::ranges::copy(thunk, code.subspan(index * kThunkSize).begin());
         bound.Bindings.at(stub.Binding).Address = base + (index * kThunkSize);
