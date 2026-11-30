@@ -223,12 +223,53 @@
             "CoInitializeEx": "partial",
             "RoInitialize": "missing",
             "GetAdaptersAddresses": "missing",
-            "WinHttpOpen": "missing",
             "NtQuerySystemInformation": "missing",
             "NtQueryInformationProcess": "missing",
             "NtAllocateVirtualMemory": "missing",
             "NtDelayExecution": "missing",
             "RtlGetVersion": "missing"
+          }
+        },
+        {
+          "name": "WinHTTP",
+          "functions": {
+            "WinHttpOpen": "missing",
+            "WinHttpConnect": "missing",
+            "WinHttpOpenRequest": "missing",
+            "WinHttpAddRequestHeaders": "missing",
+            "WinHttpSendRequest": "missing",
+            "WinHttpWriteData": "missing",
+            "WinHttpReceiveResponse": "missing",
+            "WinHttpQueryHeaders": "missing",
+            "WinHttpQueryDataAvailable": "missing",
+            "WinHttpReadData": "missing",
+            "WinHttpQueryOption": "missing",
+            "WinHttpSetOption": "missing",
+            "WinHttpSetTimeouts": "missing",
+            "WinHttpSetStatusCallback": "missing",
+            "WinHttpCrackUrl": "missing",
+            "WinHttpCloseHandle": "missing"
+          }
+        },
+        {
+          "name": "Certificates (CRYPT32)",
+          "functions": {
+            "CertOpenSystemStoreW": "missing",
+            "CertFindChainInStore": "missing",
+            "CertFreeCertificateChain": "missing",
+            "CertCloseStore": "missing"
+          }
+        },
+        {
+          "name": "Media Foundation",
+          "functions": {
+            "MFStartup": "missing",
+            "MFShutdown": "missing",
+            "MFCreateAttributes": "missing",
+            "MFCreateMediaType": "missing",
+            "MFCreateSourceResolver": "missing",
+            "MFGetSystemTime": "missing",
+            "MFCreateSourceReaderFromMediaSource": "missing"
           }
         }
       ]
