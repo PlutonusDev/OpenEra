@@ -21,13 +21,15 @@
           "name": "d3d12_xs",
           "functions": {
             "D3D12XboxCreateDevice": "partial",
-            "D3D12ConfigureVirtualMemoryX": "missing",
-            "D3D12SerializeVersionedRootSignature": "missing"
+            "D3D12ConfigureVirtualMemoryX": "partial",
+            "D3D12SerializeVersionedRootSignature": "implemented",
+            "D3D12CreateRootSignatureDeserializer": "missing"
           },
           "sources": {
             "D3D12XboxCreateDevice": ["#104", "#147", "#156", "#162"],
             "D3D12ConfigureVirtualMemoryX": ["#166"],
-            "D3D12SerializeVersionedRootSignature": ["#166"]
+            "D3D12SerializeVersionedRootSignature": ["#166"],
+            "D3D12CreateRootSignatureDeserializer": ["#172"]
           }
         },
         {
@@ -75,7 +77,7 @@
           "sources": {
             "XMemAlloc": ["#104", "#147", "#156", "#162", "#166"],
             "XMemMakeTag": ["#104", "#147", "#156", "#162"],
-            "XMemVirtualAlloc": ["#104", "#147", "#156"],
+            "XMemVirtualAlloc": ["#104", "#147", "#156", "#166"],
             "XMemGetPhysicalMemoryLayout": ["#104", "#147", "#156", "#162"],
             "XMemAllocatePhysicalPages": ["#104", "#147", "#156"],
             "XMemGetWorkingSetStatistics": ["#104", "#147", "#156", "#162", "#166"],
