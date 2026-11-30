@@ -87,9 +87,19 @@ public:
                                  const D3D12_CLEAR_VALUE* clear, Microsoft::WRL::ComPtr<ID3D12Resource>& resource,
                                  uint64_t& offset) noexcept;
 
+    // The backing buffer a title GPU range in unified memory is in, and where in it, for commands that need a
+    // resource rather than an address. Nothing if the range isn't all in one backing buffer.
+    struct BufferRange
+    {
+        Microsoft::WRL::ComPtr<ID3D12Resource> Buffer;
+        uint64_t Offset = 0;
+    };
+    [[nodiscard]] std::optional<BufferRange> BufferAt(uint64_t title, uint64_t size) const;
+
     // Title addresses for a desktop GPU range outside unified memory (a committed resource), so every
     // GPU address a title sees is in its own address space as on the console: reserved, never committed
-    // address space mapped to the range. 0 if it can't be reserved.
+    // address space mapped to the range. Resources at the same desktop address (aliased placed resources)
+    // share one range, counted, so they share a title address too. 0 if it can't be reserved.
     [[nodiscard]] uint64_t Expose(uint64_t desktop, uint64_t size) noexcept;
     void Unexpose(uint64_t title) noexcept;
 
@@ -132,6 +142,13 @@ private:
     GpuAddressMap m_map;
     mutable std::mutex m_mutex;
     std::map<uint64_t, Block> m_blocks;
+    struct Exposure
+    {
+        uint64_t Title = 0;
+        uint64_t Size = 0;
+        uint64_t References = 0;
+    };
+    std::map<uint64_t, Exposure> m_exposures; // By desktop address.
     std::vector<std::unique_ptr<Arena>> m_arenas;
     std::atomic<DeviceFactory> m_factory{nullptr};
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;

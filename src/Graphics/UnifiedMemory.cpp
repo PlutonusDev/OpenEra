@@ -783,12 +783,37 @@ HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE
     }
 }
 
+std::optional<UnifiedMemory::BufferRange> UnifiedMemory::BufferAt(uint64_t title, uint64_t size) const
+{
+    const std::scoped_lock lock(m_mutex);
+    const Block* const block = FindLocked(title);
+    if (block == nullptr || block->Home == nullptr || block->Home->Backing.empty() || size > block->Size ||
+        title - block->Title > block->Size - size)
+    {
+        return std::nullopt;
+    }
+    const Arena& arena = *block->Home;
+    const uint64_t inHeap = block->Offset + (title - block->Title);
+    const uint64_t piece = inHeap / arena.Piece;
+    const uint64_t within = inHeap - (piece * arena.Piece);
+    if (piece >= arena.Backing.size() || size > std::min(arena.Piece, arena.Size - (piece * arena.Piece)) - within)
+    {
+        return std::nullopt;
+    }
+    return BufferRange{.Buffer = arena.Backing.at(piece), .Offset = within};
+}
+
 uint64_t UnifiedMemory::Expose(uint64_t desktop, uint64_t size) noexcept
 {
     try
     {
         const std::scoped_lock lock(m_mutex);
         const uint64_t bytes = RoundUp(std::max<uint64_t>(size, 1), kPage);
+        if (const auto shared = m_exposures.find(desktop); shared != m_exposures.end() && shared->second.Size >= bytes)
+        {
+            ++shared->second.References;
+            return shared->second.Title;
+        }
         void* const reserved = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
         if (reserved == nullptr)
         {
@@ -800,7 +825,13 @@ uint64_t UnifiedMemory::Expose(uint64_t desktop, uint64_t size) noexcept
             VirtualFree(reserved, 0, MEM_RELEASE);
             return 0;
         }
-        m_blocks.emplace(title, Block{.Title = title, .Size = bytes, .Home = nullptr, .Offset = 0});
+        m_blocks.emplace(title, Block{.Title = title, .Size = bytes, .Home = nullptr, .Offset = desktop});
+        // A larger range at an address already exposed gets its own; the first stays the shared one.
+        m_exposures.try_emplace(desktop, Exposure{.Title = title, .Size = bytes, .References = 0});
+        if (m_exposures.at(desktop).Title == title)
+        {
+            m_exposures.at(desktop).References = 1;
+        }
         return title;
     }
     catch (...)
@@ -818,6 +849,15 @@ void UnifiedMemory::Unexpose(uint64_t title) noexcept
         if (found == m_blocks.end() || found->second.Home != nullptr)
         {
             return;
+        }
+        if (const auto shared = m_exposures.find(found->second.Offset);
+            shared != m_exposures.end() && shared->second.Title == title)
+        {
+            if (--shared->second.References != 0)
+            {
+                return;
+            }
+            m_exposures.erase(shared);
         }
         const Block block = found->second;
         m_blocks.erase(found);

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -18,6 +19,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "Core/Logger.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/Recording.h"
@@ -32,6 +34,8 @@ namespace
 using Microsoft::WRL::ComPtr;
 
 constexpr std::string_view kModule = "d3d12_xs.dll";
+// The 64-bit write's flag for writing the GPU timestamp instead of the value (observed as 1).
+constexpr uint32_t kBottomOfPipeTimestamp = 0x1;
 
 // HRESULT is long and Kernel::HResult is int32_t: the same 32 bits.
 HRESULT ToHresult(Kernel::HResult value) noexcept
@@ -76,14 +80,16 @@ enum class Kind : uint8_t
     RootSignature,
     PipelineState,
     QueryHeap,
+    MemoryHeap,
+    CommandSignature,
 };
 
-constexpr std::array kAllKinds = {Kind::Device,        Kind::Queue,    Kind::Allocator, Kind::List,
-                                  Kind::Fence,         Kind::Heap,     Kind::Resource,  Kind::RootSignature,
-                                  Kind::PipelineState, Kind::QueryHeap};
+constexpr std::array kAllKinds = {Kind::Device,        Kind::Queue,     Kind::Allocator,  Kind::List,
+                                  Kind::Fence,         Kind::Heap,      Kind::Resource,   Kind::RootSignature,
+                                  Kind::PipelineState, Kind::QueryHeap, Kind::MemoryHeap, Kind::CommandSignature};
 constexpr std::array<std::string_view, kAllKinds.size()> kKindNames = {
-    "device", "queue",    "allocator",      "list",           "fence",
-    "heap",   "resource", "root-signature", "pipeline-state", "query-heap"};
+    "device",   "queue",          "allocator",      "list",       "fence",       "heap",
+    "resource", "root-signature", "pipeline-state", "query-heap", "memory-heap", "command-signature"};
 
 constexpr std::string_view NameOf(Kind kind) noexcept
 {
@@ -100,6 +106,13 @@ using SlotFunction = HRESULT(STDMETHODCALLTYPE*)(StandIn* self, uint64_t first, 
 // A COM object as callers see it: a vtable pointer first. `Inner` is the desktop
 // object it stands for, or null when there's none.
 struct Presentation;
+
+// Buffers GPU memory commands on a list use, kept until the list is reset, and their timestamp query.
+struct ListCommands
+{
+    std::vector<ComPtr<ID3D12Resource>> Scratch;
+    ComPtr<ID3D12QueryHeap> Stamps;
+};
 
 struct StandIn
 {
@@ -120,6 +133,8 @@ struct StandIn
     uint64_t Offset = 0;
     // TitleAddress is an exposed range (UnifiedMemory::Expose) this stand-in owns.
     std::atomic<bool> ExposedAddress{false};
+    // Lists: what GPU memory commands use, made on first use (ListCommands).
+    std::unique_ptr<struct ListCommands> Commands;
 
     StandIn() = default;
     StandIn(const StandIn&) = delete;
@@ -380,9 +395,10 @@ D3D12_GPU_VIRTUAL_ADDRESS DesktopAddress(D3D12_GPU_VIRTUAL_ADDRESS address) noex
 
 // device slot 73: the console's CreateCommandList. Observed at the known call (after the
 // allocators) as (structure, allocator stand-in, null initial state, the desktop
-// ID3D12GraphicsCommandList IID, out pointer), with the structure's first 16 bytes all zero
-// for a direct list on node 0. Only that observed case is forwarded; any other structure is
-// recorded with its bytes until its layout has been observed too.
+// ID3D12GraphicsCommandList IID, out pointer). The structure's first 8 bytes were the desktop list
+// type for direct (0), bundle (1), compute (2) and copy (3) lists, with the other 8 bytes zero; all
+// were on node 0 (#112). Those cases are forwarded; any other structure is recorded with its bytes
+// until its layout has been observed too (the node mask hasn't been seen yet).
 HRESULT STDMETHODCALLTYPE DeviceCreateCommandListConsole(const StandIn* self, const std::array<uint64_t, 2>* parameters,
                                                          void* allocator, void* initialState, REFIID riid,
                                                          void** list) noexcept
@@ -393,7 +409,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandListConsole(const StandIn* self, co
         Record("device::slot073", "no desktop device, or no parameters");
         return E_NOTIMPL;
     }
-    if (parameters->at(0) != 0 || parameters->at(1) != 0)
+    const uint64_t type = parameters->at(0);
+    if (type > D3D12_COMMAND_LIST_TYPE_COPY || parameters->at(1) != 0)
     {
         try
         {
@@ -409,7 +426,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandListConsole(const StandIn* self, co
         Kind::List, riid, list, "device::CreateCommandList",
         [&](ComPtr<ID3D12GraphicsCommandList>& created) noexcept
         {
-            return device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            return device->CreateCommandList(0, static_cast<D3D12_COMMAND_LIST_TYPE>(type),
                                              Unwrap<ID3D12CommandAllocator>(allocator),
                                              Unwrap<ID3D12PipelineState>(initialState), IID_PPV_ARGS(&created));
         });
@@ -787,6 +804,517 @@ ResourceGetGpuVirtualAddress(StandIn* self) noexcept
     return queue == nullptr ? E_NOTIMPL : queue->GetTimestampFrequency(frequency);
 }
 
+// ---- Graphics checks (#143) ----------------------------------------------------
+// Matched against a test title's graphics checks, each recorded with its arguments; list methods from
+// desktop slot 28 on sit four slots later, and queue methods from 10 on two later.
+
+// device slot 7: GetNodeCount (desktop slot). Observed with no arguments at feature support.
+[[gsl::suppress("f.6")]] UINT STDMETHODCALLTYPE DeviceGetNodeCount(const StandIn* self) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    return device == nullptr ? 1 : device->GetNodeCount();
+}
+
+// device slot 21: CreateDepthStencilView (desktop slot). Observed as (resource stand-in, description,
+// handle) in the depth checks.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
+DeviceCreateDepthStencilView(const StandIn* self, void* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
+                             D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    if (auto* const device = InnerAs<ID3D12Device>(self))
+    {
+        device->CreateDepthStencilView(Unwrap<ID3D12Resource>(resource), desc, handle);
+    }
+}
+
+// device slot 28: CreateHeap (desktop slot). Observed as (description, the desktop ID3D12Heap IID, out)
+// in the placed-resource aliasing check.
+HRESULT STDMETHODCALLTYPE DeviceCreateHeap(const StandIn* self, const D3D12_HEAP_DESC* desc, REFIID riid,
+                                           void** heap) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr)
+    {
+        Record("device::slot028", "no desktop device");
+        return E_NOTIMPL;
+    }
+    return CreateChild<ID3D12Heap>(Kind::MemoryHeap, riid, heap, "device::CreateHeap",
+                                   [&](ComPtr<ID3D12Heap>& created) noexcept
+                                   { return device->CreateHeap(desc, IID_PPV_ARGS(&created)); });
+}
+
+// device slot 25: GetResourceAllocationInfo (desktop slot), which returns a 16-byte structure. Observed with
+// the return buffer in the first register and the device in the second, then (0, 1, &description): the
+// hidden return pointer comes before `this`. The device is checked before anything is written.
+[[gsl::suppress("type.1"), gsl::suppress("f.6")]] D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE
+DeviceGetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* info, void* self, UINT visibleMask, UINT count,
+                                const D3D12_RESOURCE_DESC* descs) noexcept
+{
+    if (info == nullptr || !IsStandIn(self) || static_cast<const StandIn*>(self)->Type != Kind::Device)
+    {
+        Record("device::slot025", "not called with a return buffer and the device");
+        return info;
+    }
+    auto* const device = InnerAs<ID3D12Device>(static_cast<const StandIn*>(self));
+    *info = device == nullptr || descs == nullptr
+                ? D3D12_RESOURCE_ALLOCATION_INFO{.SizeInBytes = UINT64_MAX, .Alignment = 0}
+                : device->GetResourceAllocationInfo(visibleMask, count, descs);
+    return info;
+}
+
+// device slot 29: CreatePlacedResource (desktop slot). Observed as (memory-heap stand-in, 0, buffer
+// description, COPY_DEST, null, riid, out) in the placed-resource aliasing check.
+HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResource(const StandIn* self, void* heap, UINT64 offset,
+                                                     const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                                                     const D3D12_CLEAR_VALUE* clear, REFIID riid,
+                                                     void** resource) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr)
+    {
+        Record("device::slot029", "no desktop device");
+        return E_NOTIMPL;
+    }
+    return CreateChild<ID3D12Resource>(Kind::Resource, riid, resource, "device::CreatePlacedResource",
+                                       [&](ComPtr<ID3D12Resource>& created) noexcept
+                                       {
+                                           return device->CreatePlacedResource(Unwrap<ID3D12Heap>(heap), offset, desc,
+                                                                               state, clear, IID_PPV_ARGS(&created));
+                                       });
+}
+
+// device slot 41: CreateCommandSignature (desktop slot). Observed as (description, null root signature,
+// the desktop ID3D12CommandSignature IID, out) in the indirect-execution check.
+HRESULT STDMETHODCALLTYPE DeviceCreateCommandSignature(const StandIn* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
+                                                       void* signature, REFIID riid, void** commandSignature) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr)
+    {
+        Record("device::slot041", "no desktop device");
+        return E_NOTIMPL;
+    }
+    return CreateChild<ID3D12CommandSignature>(
+        Kind::CommandSignature, riid, commandSignature, "device::CreateCommandSignature",
+        [&](ComPtr<ID3D12CommandSignature>& created) noexcept
+        {
+            return device->CreateCommandSignature(desc, Unwrap<ID3D12RootSignature>(signature), IID_PPV_ARGS(&created));
+        });
+}
+
+// list slot 27: ExecuteBundle (desktop slot). Observed with the bundle's list stand-in.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListExecuteBundle(const StandIn* self, void* bundle) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->ExecuteBundle(Unwrap<ID3D12GraphicsCommandList>(bundle));
+    }
+}
+
+// list slot 61: ExecuteIndirect (desktop 59). Observed as (command-signature stand-in, 1, argument buffer,
+// 0, null, 0) in the indirect-execution check.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListExecuteIndirect(const StandIn* self, void* signature, UINT count,
+                                                                    void* arguments, UINT64 argumentOffset,
+                                                                    void* counts, UINT64 countOffset) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->ExecuteIndirect(Unwrap<ID3D12CommandSignature>(signature), count, Unwrap<ID3D12Resource>(arguments),
+                              argumentOffset + OffsetOf(arguments), Unwrap<ID3D12Resource>(counts),
+                              countOffset + OffsetOf(counts));
+    }
+}
+
+// list slot 86: CopyResource (desktop 17). Observed as (readback buffer, results buffer) after the compute
+// dispatch, next to CopyTextureRegion at its console-only slot 85.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListCopyResource(const StandIn* self, void* destination,
+                                                                 void* source) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->CopyResource(Unwrap<ID3D12Resource>(destination), Unwrap<ID3D12Resource>(source));
+    }
+}
+
+// fence slot 10: Signal (desktop slot). Observed as (1) in the CPU-side signal check.
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE FenceSignal(const StandIn* self, UINT64 value) noexcept
+{
+    auto* const fence = InnerAs<ID3D12Fence>(self);
+    return fence == nullptr ? E_NOTIMPL : fence->Signal(value);
+}
+
+// queue slot 17: Wait (desktop 15). Observed as (fence stand-in, 1) in the GPU wait check.
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE QueueWait(const StandIn* self, void* fence, UINT64 value) noexcept
+{
+    auto* const queue = InnerAs<ID3D12CommandQueue>(self);
+    return queue == nullptr ? E_NOTIMPL : queue->Wait(Unwrap<ID3D12Fence>(fence), value);
+}
+
+// queue slot 19: GetClockCalibration (desktop 17). Observed as (&gpu, &cpu) in the clock check.
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE QueueGetClockCalibration(const StandIn* self, UINT64* gpu,
+                                                                            UINT64* cpu) noexcept
+{
+    auto* const queue = InnerAs<ID3D12CommandQueue>(self);
+    return queue == nullptr ? E_NOTIMPL : queue->GetClockCalibration(gpu, cpu);
+}
+
+// list slot 40: SetGraphicsRoot32BitConstants (desktop 36). Observed as (0, 4, &constants, 0) in the
+// triangle check.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListSetGraphicsRoot32BitConstants(const StandIn* self, UINT index,
+                                                                                  UINT count, const void* data,
+                                                                                  UINT offset) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->SetGraphicsRoot32BitConstants(index, count, data, offset);
+    }
+}
+
+// list slot 48: IASetVertexBuffers (desktop 44). Observed as (0, 1, &views) in the triangle check, the
+// views' addresses from GetGPUVirtualAddress, so they're translated.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListIASetVertexBuffers(const StandIn* self, UINT start, UINT count,
+                                                                       const D3D12_VERTEX_BUFFER_VIEW* views) noexcept
+{
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    if (list == nullptr)
+    {
+        return;
+    }
+    if (views == nullptr || count == 0)
+    {
+        list->IASetVertexBuffers(start, count, nullptr);
+        return;
+    }
+    // D3D12 has at most 32 input slots.
+    std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> desktop{};
+    const UINT used = std::min(count, UINT{D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT});
+    const auto input = std::span(views, used);
+    std::ranges::transform(input, desktop.begin(),
+                           [](D3D12_VERTEX_BUFFER_VIEW view) noexcept
+                           {
+                               view.BufferLocation = DesktopAddress(view.BufferLocation);
+                               return view;
+                           });
+    list->IASetVertexBuffers(start, used, desktop.data());
+}
+
+// list slot 51: ClearDepthStencilView (desktop 47). Observed as (DSV handle, 1 (depth), 0, 0) in the
+// depth checks.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListClearDepthStencilView(const StandIn* self,
+                                                                          D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                                                          D3D12_CLEAR_FLAGS flags, FLOAT depth,
+                                                                          UINT8 stencil, UINT count,
+                                                                          const D3D12_RECT* rects) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->ClearDepthStencilView(view, flags, depth, stencil, count, rects);
+    }
+}
+
+// ---- GPU memory commands (#150) ------------------------------------------------
+// Console command lists write GPU memory by address: fill, copy, and a 64-bit write once earlier work is
+// done. Matched against a test title's GPU-memory check, each recorded with its arguments. The addresses
+// are in unified memory, so each becomes the backing buffer and offset it's in, moved out of COMMON for
+// the command and back after it.
+
+D3D12_RESOURCE_BARRIER StateBarrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                                    D3D12_RESOURCE_STATES after) noexcept
+{
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = resource;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = before;
+    barrier.Transition.StateAfter = after;
+    return barrier;
+}
+
+// Earlier GPU work, through any resource or address, is done with the memory first.
+[[gsl::suppress("f.6")]] void WaitForEarlierWork(ID3D12GraphicsCommandList& list) noexcept
+{
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = nullptr;
+    list.ResourceBarrier(1, &barrier);
+}
+
+ListCommands& CommandsOf(StandIn& list)
+{
+    if (!list.Commands)
+    {
+        list.Commands = std::make_unique<ListCommands>();
+    }
+    return *list.Commands;
+}
+
+// The backing buffer behind a title GPU range, kept alive with the list until it's reset.
+std::optional<UnifiedMemory::BufferRange> ListBuffer(StandIn& list, D3D12_GPU_VIRTUAL_ADDRESS address, uint64_t bytes)
+{
+    auto range = UnifiedMemory::Instance().BufferAt(address, bytes);
+    if (range)
+    {
+        CommandsOf(list).Scratch.push_back(range->Buffer);
+    }
+    return range;
+}
+
+// A buffer of `bytes` the list keeps until it's reset.
+ID3D12Resource* ListScratch(StandIn& list, ID3D12Device& device, D3D12_HEAP_TYPE type, uint64_t bytes,
+                            D3D12_RESOURCE_STATES state)
+{
+    const D3D12_HEAP_PROPERTIES heap{.Type = type,
+                                     .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                     .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                     .CreationNodeMask = 0,
+                                     .VisibleNodeMask = 0};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                                   .Alignment = 0,
+                                   .Width = bytes,
+                                   .Height = 1,
+                                   .DepthOrArraySize = 1,
+                                   .MipLevels = 1,
+                                   .Format = DXGI_FORMAT_UNKNOWN,
+                                   .SampleDesc = {.Count = 1, .Quality = 0},
+                                   .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                   .Flags = D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&buffer))))
+    {
+        return nullptr;
+    }
+    return CommandsOf(list).Scratch.emplace_back(std::move(buffer)).Get();
+}
+
+[[gsl::suppress("f.6")]] ComPtr<ID3D12Device> DeviceOf(ID3D12GraphicsCommandList& list) noexcept
+{
+    ComPtr<ID3D12Device> device;
+    std::ignore = list.GetDevice(IID_PPV_ARGS(&device));
+    return device;
+}
+
+void RecordArguments(std::string_view symbol, std::string_view note) noexcept
+{
+    try
+    {
+        Record(symbol, note);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+}
+
+// list slot 63: fill with a 32-bit value. Observed as (GPU address, 0x4000, 0xFEEDFACE, 0). Small fills are
+// written as immediates; larger ones are copied from a buffer of the value.
+// The immediates are at most 256 KiB / 4 of them, so their count fits a UINT.
+[[gsl::suppress("f.6"), gsl::suppress("type.1")]] void STDMETHODCALLTYPE
+ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, UINT value, UINT flags) noexcept
+{
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    ComPtr<ID3D12GraphicsCommandList2> immediate;
+    if (self == nullptr || list == nullptr || FAILED(list->QueryInterface(IID_PPV_ARGS(&immediate))) || bytes == 0 ||
+        bytes % 4 != 0)
+    {
+        RecordArguments("list::FillMemory", "no desktop list, or not whole 32-bit values");
+        return;
+    }
+    try
+    {
+        if (flags != 0)
+        {
+            Record(std::format("list::FillMemory flags {:#x}", flags), "not used");
+        }
+        const auto range = ListBuffer(*self, address, bytes);
+        if (!range)
+        {
+            Record("list::FillMemory address", "not in GPU-visible memory");
+            return;
+        }
+        ID3D12Resource* const buffer = range->Buffer.Get();
+        if (buffer == nullptr)
+        {
+            return;
+        }
+        WaitForEarlierWork(*list);
+        const auto before = StateBarrier(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &before);
+        constexpr uint64_t kImmediateBytes = uint64_t{256} << 10;
+        if (bytes <= kImmediateBytes)
+        {
+            std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values(bytes / 4);
+            const uint64_t start = buffer->GetGPUVirtualAddress() + range->Offset;
+            for (size_t index = 0; index < values.size(); ++index)
+            {
+                values.at(index) = {.Dest = start + (index * 4), .Value = value};
+            }
+            immediate->WriteBufferImmediate(static_cast<UINT>(values.size()), values.data(), nullptr);
+        }
+        else
+        {
+            const auto device = DeviceOf(*list);
+            const uint64_t chunk = std::min<uint64_t>(bytes, uint64_t{1} << 20);
+            ID3D12Resource* const pattern = device ? ListScratch(*self, *device.Get(), D3D12_HEAP_TYPE_UPLOAD, chunk,
+                                                                 D3D12_RESOURCE_STATE_GENERIC_READ)
+                                                   : nullptr;
+            void* mapped = nullptr;
+            if (pattern != nullptr && SUCCEEDED(pattern->Map(0, nullptr, &mapped)))
+            {
+                std::ranges::fill(std::span(static_cast<UINT*>(mapped), chunk / 4), value);
+                pattern->Unmap(0, nullptr);
+                for (uint64_t done = 0; done < bytes; done += chunk)
+                {
+                    list->CopyBufferRegion(buffer, range->Offset + done, pattern, 0, std::min(chunk, bytes - done));
+                }
+            }
+        }
+        const auto after = StateBarrier(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1, &after);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): nothing more is recorded if the values can't be built.
+    {
+    }
+}
+
+// list slot 62: copy between GPU addresses. Observed as (destination, source, 0x4000, 0). A copy within one
+// backing buffer goes through a scratch buffer, as a buffer can't be both copied from and to at once.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListCopyMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS destination,
+                                                               D3D12_GPU_VIRTUAL_ADDRESS source, UINT64 bytes,
+                                                               UINT flags) noexcept
+{
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    if (self == nullptr || list == nullptr || bytes == 0)
+    {
+        return;
+    }
+    try
+    {
+        if (flags != 0)
+        {
+            Record(std::format("list::CopyMemory flags {:#x}", flags), "not used");
+        }
+        const auto to = ListBuffer(*self, destination, bytes);
+        const auto from = ListBuffer(*self, source, bytes);
+        if (!to || !from)
+        {
+            Record("list::CopyMemory address", "not in GPU-visible memory");
+            return;
+        }
+        WaitForEarlierWork(*list);
+        ID3D12Resource* const target = to->Buffer.Get();
+        ID3D12Resource* const origin = from->Buffer.Get();
+        if (target == nullptr || origin == nullptr)
+        {
+            return;
+        }
+        if (target != origin)
+        {
+            const std::array before = {
+                StateBarrier(origin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                StateBarrier(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            list->ResourceBarrier(UINT{2}, before.data());
+            list->CopyBufferRegion(target, to->Offset, origin, from->Offset, bytes);
+            const std::array after = {
+                StateBarrier(origin, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                StateBarrier(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
+            list->ResourceBarrier(UINT{2}, after.data());
+            return;
+        }
+        const auto device = DeviceOf(*list);
+        ID3D12Resource* const staging =
+            device ? ListScratch(*self, *device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST)
+                   : nullptr;
+        if (staging == nullptr)
+        {
+            Record("list::CopyMemory staging", "no scratch buffer for a copy within one buffer");
+            return;
+        }
+        const auto read = StateBarrier(origin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &read);
+        list->CopyBufferRegion(staging, 0, origin, from->Offset, bytes);
+        const std::array swap = {
+            StateBarrier(origin, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            StateBarrier(staging, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+        list->ResourceBarrier(UINT{2}, swap.data());
+        list->CopyBufferRegion(target, to->Offset, staging, 0, bytes);
+        const auto done = StateBarrier(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1, &done);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+}
+
+// list slot 72: write a 64-bit value once earlier work is done. Observed as (GPU address, value, 0, 0), and
+// with a flag for the GPU timestamp instead of the value. The value is two marker-mode immediates; the
+// timestamp is a timestamp query resolved into the address.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListWrite64BottomOfPipe(StandIn* self,
+                                                                        D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 value,
+                                                                        UINT flush, UINT flags) noexcept
+{
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    ComPtr<ID3D12GraphicsCommandList2> immediate;
+    if (self == nullptr || list == nullptr || FAILED(list->QueryInterface(IID_PPV_ARGS(&immediate))))
+    {
+        return;
+    }
+    try
+    {
+        Core::LogTrace("list::Write64BottomOfPipe({:#x}, {:#x}, flush {:#x}, flags {:#x})", address, value, flush,
+                       flags);
+        if (flush != 0 || (flags & ~kBottomOfPipeTimestamp) != 0)
+        {
+            Record(std::format("list::Write64BottomOfPipe flush {:#x} flags {:#x}", flush, flags), "not used");
+        }
+        const auto range = ListBuffer(*self, address, sizeof(uint64_t));
+        if (!range)
+        {
+            Record("list::Write64BottomOfPipe address", "not in GPU-visible memory");
+            return;
+        }
+        ID3D12Resource* const buffer = range->Buffer.Get();
+        if (buffer == nullptr)
+        {
+            return;
+        }
+        const auto before = StateBarrier(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &before);
+        if ((flags & kBottomOfPipeTimestamp) != 0)
+        {
+            if (!CommandsOf(*self).Stamps)
+            {
+                const auto device = DeviceOf(*list);
+                const D3D12_QUERY_HEAP_DESC desc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = 1, .NodeMask = 0};
+                if (device)
+                {
+                    std::ignore = device->CreateQueryHeap(&desc, IID_PPV_ARGS(&CommandsOf(*self).Stamps));
+                }
+            }
+            if (CommandsOf(*self).Stamps)
+            {
+                list->EndQuery(CommandsOf(*self).Stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                list->ResolveQueryData(CommandsOf(*self).Stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, buffer,
+                                       range->Offset);
+            }
+        }
+        else
+        {
+            const uint64_t start = buffer->GetGPUVirtualAddress() + range->Offset;
+            const auto halves = std::bit_cast<std::array<UINT, 2>>(value);
+            const std::array values = {D3D12_WRITEBUFFERIMMEDIATE_PARAMETER{.Dest = start, .Value = halves.front()},
+                                       D3D12_WRITEBUFFERIMMEDIATE_PARAMETER{.Dest = start + 4, .Value = halves.back()}};
+            const std::array modes = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+                                      D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+            immediate->WriteBufferImmediate(UINT{2}, values.data(), modes.data());
+        }
+        const auto after = StateBarrier(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1, &after);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+}
+
 // ---- Compute -----------------------------------------------------------------
 // Matched against a test title's compute passes, each recorded with its arguments: pipeline, root
 // signature, root constants, two root UAVs from GetGPUVirtualAddress, a dispatch with timestamps
@@ -921,6 +1449,10 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
         return E_NOTIMPL;
     }
     self->Shown.Reset();
+    if (self->Commands)
+    {
+        self->Commands->Scratch.clear();
+    }
     return list->Reset(Unwrap<ID3D12CommandAllocator>(allocator), Unwrap<ID3D12PipelineState>(pipeline));
 }
 
@@ -1177,6 +1709,12 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(39) = AsSlot(&DeviceCreateQueryHeap);
         table.at(44) = AsSlot(&DeviceCreatePlacedResourceX);
         table.at(62) = AsSlot(&DeviceCreateComputePipelineStateConsole);
+        table.at(7) = AsSlot(&DeviceGetNodeCount);
+        table.at(21) = AsSlot(&DeviceCreateDepthStencilView);
+        table.at(28) = AsSlot(&DeviceCreateHeap);
+        table.at(29) = AsSlot(&DeviceCreatePlacedResource);
+        table.at(25) = AsSlot(&DeviceGetResourceAllocationInfo);
+        table.at(41) = AsSlot(&DeviceCreateCommandSignature);
         table.at(73) = AsSlot(&DeviceCreateCommandListConsole);
     }
     else if (kind == Kind::List)
@@ -1194,6 +1732,15 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(50) = AsSlot(&ListOMSetRenderTargets);
         table.at(52) = AsSlot(&ListClearRenderTargetView);
         table.at(85) = AsSlot(&ListCopyTextureRegion);
+        table.at(40) = AsSlot(&ListSetGraphicsRoot32BitConstants);
+        table.at(48) = AsSlot(&ListIASetVertexBuffers);
+        table.at(51) = AsSlot(&ListClearDepthStencilView);
+        table.at(27) = AsSlot(&ListExecuteBundle);
+        table.at(86) = AsSlot(&ListCopyResource);
+        table.at(61) = AsSlot(&ListExecuteIndirect);
+        table.at(62) = AsSlot(&ListCopyMemory);
+        table.at(63) = AsSlot(&ListFillMemory);
+        table.at(72) = AsSlot(&ListWrite64BottomOfPipe);
         table.at(14) = AsSlot(&ListDispatch);
         table.at(15) = AsSlot(&ListCopyBufferRegion);
         table.at(25) = AsSlot(&ListSetPipelineState);
@@ -1208,12 +1755,15 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(10) = AsSlot(&QueueExecuteCommandLists);
         table.at(16) = AsSlot(&QueueSignal);
         table.at(18) = AsSlot(&QueueGetTimestampFrequency);
+        table.at(17) = AsSlot(&QueueWait);
+        table.at(19) = AsSlot(&QueueGetClockCalibration);
         table.at(32) = &QueuePresent;
     }
     else if (kind == Kind::Fence)
     {
         table.at(8) = AsSlot(&FenceGetCompletedValue);
         table.at(9) = AsSlot(&FenceSetEventOnCompletion);
+        table.at(10) = AsSlot(&FenceSignal);
     }
     else if (kind == Kind::Allocator)
     {

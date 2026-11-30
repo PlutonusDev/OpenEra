@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <tuple>
 
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
@@ -435,4 +436,115 @@ TEST_CASE("Console placed resources live at their GPU address", "[graphics][cons
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     int result = 0;
     CHECK(UnifiedMemory::Instance().Free(block, 0, MEM_RELEASE, result));
+}
+
+TEST_CASE("Aliased desktop resources share an exposed address, and blocks resolve to their buffer",
+          "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    const auto buffer = Committed(*device.Get(), D3D12_HEAP_TYPE_DEFAULT, 0x100, D3D12_RESOURCE_STATE_COMMON);
+    const uint64_t desktop = buffer->GetGPUVirtualAddress();
+    const uint64_t first = memory.Expose(desktop, 0x100);
+    const uint64_t second = memory.Expose(desktop, 0x100);
+    REQUIRE(first != 0);
+    CHECK(second == first);
+    memory.Unexpose(first);
+    CHECK(memory.Translate(first) == desktop); // Still held by the second.
+    memory.Unexpose(second);
+    CHECK_FALSE(memory.Translate(first).has_value());
+
+    auto* const block = static_cast<uint8_t*>(memory.Allocate(nullptr, 2 * k64K, k64K, 0, false));
+    REQUIRE(block != nullptr);
+    const auto title = std::bit_cast<uint64_t>(block);
+    const auto range = memory.BufferAt(title + 0x100, 0x200);
+    REQUIRE(range.has_value());
+    CHECK(range->Buffer->GetGPUVirtualAddress() + range->Offset == *memory.Translate(title + 0x100));
+    CHECK_FALSE(memory.BufferAt(title + (2 * k64K) - 4, 8).has_value()); // Runs past the block.
+    CHECK_FALSE(memory.BufferAt(0x1000, 4).has_value());
+    int result = 0;
+    CHECK(memory.Free(block, 0, MEM_RELEASE, result));
+}
+
+TEST_CASE("Console GPU memory commands write unified memory", "[graphics][console][memory]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    OpenEra::Kernel::ShimRegistry shims;
+    REQUIRE(OpenEra::Graphics::RegisterGraphicsShims(shims, &stubs));
+    const auto resolved = shims.Resolve("d3d12_xs.dll", "D3D12XboxCreateDevice");
+    REQUIRE(resolved.has_value());
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(OpenEra::Kernel::FromShimProc<CreateConsoleDevice>(resolved->Export->Proc)(
+                nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    if (UnifiedMemory::Instance().Device() == nullptr)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    constexpr uint64_t kWords = 1024;
+    auto* const memory = static_cast<uint32_t*>(UnifiedMemory::Instance().Allocate(nullptr, k64K, k64K, 0, false));
+    REQUIRE(memory != nullptr);
+    const auto base = std::bit_cast<uint64_t>(memory);
+    const std::span words(memory, k64K / 4);
+
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    void* queue = nullptr;
+    void* allocator = nullptr;
+    void* list = nullptr;
+    void* fence = nullptr;
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID,
+                                                                    void**)>(slot(device, 8))(
+                device, &queueDesc, __uuidof(ID3D12CommandQueue), &queue) == S_OK);
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(
+                slot(device, 9))(device, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                 &allocator) == S_OK);
+    const std::array<uint64_t, 2> direct{};
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const std::array<uint64_t, 2>*, void*, void*,
+                                                                    REFIID, void**)>(slot(device, 73))(
+                device, &direct, allocator, nullptr, __uuidof(ID3D12GraphicsCommandList), &list) == S_OK);
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(
+                slot(device, 36))(device, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &fence) == S_OK);
+
+    // Fill a range, copy it within the same block, write a value and a timestamp.
+    OpenEra::Kernel::FromShimProc<void STDMETHODCALLTYPE(void*, uint64_t, UINT64, UINT, UINT)>(slot(list, 63))(
+        list, base, kWords * 4, 0xFEED'FACEU, 0);
+    OpenEra::Kernel::FromShimProc<void STDMETHODCALLTYPE(void*, uint64_t, uint64_t, UINT64, UINT)>(slot(list, 62))(
+        list, base + (kWords * 4), base, kWords * 4, 0);
+    using Write64 = void STDMETHODCALLTYPE(void*, uint64_t, UINT64, UINT, UINT);
+    OpenEra::Kernel::FromShimProc<Write64>(slot(list, 72))(list, base + (3 * kWords * 4), 0x1122'3344'5566'7788ULL, 0,
+                                                           0);
+    OpenEra::Kernel::FromShimProc<Write64>(slot(list, 72))(list, base + (3 * kWords * 4) + 8, 0, 0, 1);
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*)>(slot(list, 9))(list) == S_OK);
+
+    const std::array lists = {list};
+    OpenEra::Kernel::FromShimProc<void STDMETHODCALLTYPE(void*, UINT, void* const*)>(slot(queue, 10))(queue, 1,
+                                                                                                      lists.data());
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, void*, UINT64)>(slot(queue, 16))(
+                queue, fence, 1) == S_OK);
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT64, HANDLE)>(slot(fence, 9))(
+                fence, 1, nullptr) == S_OK);
+
+    CHECK(std::ranges::all_of(words.first(2 * kWords), [](uint32_t word) { return word == 0xFEED'FACEU; }));
+    uint64_t value = 0;
+    uint64_t stamp = 0;
+    std::memcpy(&value, words.subspan(3 * kWords).data(), sizeof(value));
+    std::memcpy(&stamp, words.subspan((3 * kWords) + 2).data(), sizeof(stamp));
+    CHECK(value == 0x1122'3344'5566'7788ULL);
+    CHECK(stamp != 0);
+    for (void* const object : {list, allocator, fence, queue, device})
+    {
+        std::ignore = OpenEra::Kernel::FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(object, 2))(object);
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    int result = 0;
+    CHECK(UnifiedMemory::Instance().Free(memory, 0, MEM_RELEASE, result));
 }
