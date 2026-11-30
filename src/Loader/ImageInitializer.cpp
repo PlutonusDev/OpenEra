@@ -5,11 +5,13 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -27,6 +29,15 @@
 #include "Kernel/ExitShims.h"
 #include "Kernel/ShimGuard.h"
 #include "Loader/ImageMapper.h"
+
+extern "C"
+{
+    // Room in OpenEra's own TLS for a title executable's, which takes over its slot (see ClaimSlotZero). Never
+    // accessed by name; initialised, so it's in the template the OS loader copies rather than zero fill.
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,readability-identifier-naming)
+    __declspec(thread) unsigned char OpenEraTitleTlsReserve[0x1'0000] = {1};
+}
+#pragma comment(linker, "/INCLUDE:OpenEraTitleTlsReserve")
 
 namespace OpenEra::Loader
 {
@@ -114,6 +125,133 @@ std::optional<uint32_t> VaToRva(const PeImage& image, uint64_t va) noexcept
         return std::nullopt;
     }
     return LowDword(va - base);
+}
+
+// A thread's TLS array is at offset 0x58 of its TEB (gs:[0x58] on the thread), and the executable's static
+// TLS is its slot 0 (the PE Format specification's TLS section).
+constexpr uint64_t kTebTlsArray = 0x58;
+constexpr DWORD kSuspendFailed = 0xFFFF'FFFF; // SuspendThread's (DWORD)-1.
+
+// What NtQueryInformationThread fills in for ThreadBasicInformation (0).
+struct ThreadBasicInformation
+{
+    LONG ExitStatus;
+    void* TebBaseAddress;
+    std::array<void*, 2> ClientId;
+    uintptr_t AffinityMask;
+    LONG Priority;
+    LONG BasePriority;
+};
+static_assert(sizeof(ThreadBasicInformation) == 48);
+using QueryThreadFunction = LONG NTAPI(HANDLE, ULONG, void*, ULONG, ULONG*);
+
+// Slot `index` of a TLS array, which callers have checked isn't null.
+[[gsl::suppress("bounds.1"), gsl::suppress("f.23")]] void*& TlsSlotOf(void** array, uint32_t index) noexcept
+{
+    return array[index]; // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic): the OS sizes the array.
+}
+
+// Calls `visit` with each running thread's TLS array (null if it can't be read), then `last`, while the
+// process's other threads are suspended, so none is halfway through reading its TLS. Neither may allocate:
+// a suspended thread may hold the heap's lock.
+template <typename Visit, typename Last>
+bool WithThreadsStopped(const Visit& visit, const Last& last)
+{
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto* const query = std::bit_cast<QueryThreadFunction*>(
+        std::bit_cast<uintptr_t>(ntdll == nullptr ? nullptr : GetProcAddress(ntdll, "NtQueryInformationThread")));
+    if (query == nullptr)
+    {
+        return false;
+    }
+    const DWORD self = GetCurrentThreadId();
+    std::vector<Handle> threads;
+    for (const DWORD id : RunningProcessThreads())
+    {
+        if (id != self)
+        {
+            if (Handle thread(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, FALSE, id)); thread)
+            {
+                threads.push_back(std::move(thread));
+            }
+        }
+    }
+    std::vector<void**> arrays(threads.size(), nullptr);
+    std::vector<char> suspended(threads.size(), 0);
+    for (size_t index = 0; index < threads.size(); ++index)
+    {
+        suspended.at(index) = SuspendThread(threads.at(index).get()) != kSuspendFailed ? 1 : 0;
+    }
+    for (size_t index = 0; index < threads.size(); ++index)
+    {
+        ThreadBasicInformation info{};
+        if (suspended.at(index) != 0 && query(threads.at(index).get(), 0, &info, sizeof(info), nullptr) >= 0 &&
+            info.TebBaseAddress != nullptr)
+        {
+            arrays.at(index) = *std::bit_cast<void***>(std::bit_cast<uint64_t>(info.TebBaseAddress) + kTebTlsArray);
+        }
+    }
+    for (void** const array : arrays)
+    {
+        visit(array);
+    }
+    visit(std::bit_cast<void**>(__readgsqword(kTebTlsArray)));
+    last();
+    for (size_t index = 0; index < threads.size(); ++index)
+    {
+        if (suspended.at(index) != 0)
+        {
+            ResumeThread(threads.at(index).get());
+        }
+    }
+    return true;
+}
+
+// The running executable's TLS: its template, index variable and directory fields.
+struct HostTls
+{
+    std::span<std::byte> Template;
+    uint32_t* Index = nullptr;
+    uint32_t ZeroFill = 0;
+    uint32_t Characteristics = 0;
+
+    [[nodiscard]] size_t BlockSize() const noexcept { return Template.size() + ZeroFill; }
+};
+
+// Moving OpenEra's own TLS out of slot 0 happens once per process.
+struct HostTlsMoveState
+{
+    std::mutex Mutex;
+    std::optional<uint32_t> Slot;
+    bool Tried = false;
+};
+
+HostTlsMoveState& HostTlsMove() noexcept
+{
+    static HostTlsMoveState state;
+    return state;
+}
+
+std::optional<HostTls> FindHostTls() noexcept
+{
+    const auto base = std::bit_cast<uint64_t>(GetModuleHandleW(nullptr));
+    const auto& dos = *std::bit_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto& nt = *std::bit_cast<const IMAGE_NT_HEADERS64*>(base + std::bit_cast<uint32_t>(dos.e_lfanew));
+    const auto& entry = std::span(nt.OptionalHeader.DataDirectory).subspan(IMAGE_DIRECTORY_ENTRY_TLS).front();
+    if (entry.VirtualAddress == 0 || entry.Size < sizeof(IMAGE_TLS_DIRECTORY64))
+    {
+        return std::nullopt;
+    }
+    const auto& tls = *std::bit_cast<const IMAGE_TLS_DIRECTORY64*>(base + entry.VirtualAddress);
+    if (tls.EndAddressOfRawData < tls.StartAddressOfRawData || tls.AddressOfIndex == 0)
+    {
+        return std::nullopt;
+    }
+    return HostTls{.Template = std::span(std::bit_cast<std::byte*>(tls.StartAddressOfRawData),
+                                         tls.EndAddressOfRawData - tls.StartAddressOfRawData),
+                   .Index = std::bit_cast<uint32_t*>(tls.AddressOfIndex),
+                   .ZeroFill = tls.SizeOfZeroFill,
+                   .Characteristics = tls.Characteristics};
 }
 
 // Title code is called through pointers built from its RVAs, which are never null.
@@ -381,8 +519,17 @@ struct ImageInitializer::State
             return false;
         }
         // Copied from the mapped image, so pointers in the template are already relocated.
-        const auto index =
-            CreateSlot(bytes.subspan(*startRva, size), directory.ZeroFillSize, directory.Characteristics);
+        const auto tlsTemplate = bytes.subspan(*startRva, size);
+        if (!IsDll(module.Pe))
+        {
+            if (ClaimSlotZero(tlsTemplate, directory.ZeroFillSize) && WriteTlsIndex(module, *indexRva, 0))
+            {
+                log.Info("Modules: {} uses TLS index 0", module.Name);
+                return true;
+            }
+            log.Warn("Modules: {} can't have TLS index 0; code that assumes it will use the wrong TLS", module.Name);
+        }
+        const auto index = CreateSlot(tlsTemplate, directory.ZeroFillSize, directory.Characteristics);
         if (!index || !WriteTlsIndex(module, *indexRva, *index))
         {
             log.Warn("Modules: setting up TLS for {} failed", module.Name);
@@ -391,6 +538,89 @@ struct ImageInitializer::State
         Slots.back().Owner = &module;
         log.Info("Modules: {} uses TLS index {}", module.Name, *index);
         return true;
+    }
+
+    // OpenEra's own executable has TLS slot 0, which the OS loader always gives the executable. Its TLS moves
+    // to a slot copy, carrying every thread's values over, so slot 0 can go to a title's executable. Once.
+    bool MoveHostTls()
+    {
+        auto& move = HostTlsMove();
+        const std::scoped_lock lock(move.Mutex);
+        if (move.Slot || move.Tried)
+        {
+            return move.Slot.has_value();
+        }
+        move.Tried = true;
+        const auto host = FindHostTls();
+        if (!host || *host->Index != 0)
+        {
+            return false;
+        }
+        const std::vector<std::byte> original(host->Template.begin(), host->Template.end());
+        const auto slot = CreateSlot(original, host->ZeroFill, host->Characteristics);
+        if (!slot)
+        {
+            return false;
+        }
+        // Never unloaded: OpenEra's TLS lives in it from now on.
+        std::ignore = Slots.back().Module.release();
+        Slots.pop_back();
+        const uint32_t moved = *slot;
+        const size_t blockSize = host->BlockSize();
+        uint32_t* const index = host->Index;
+        const bool stopped = WithThreadsStopped(
+            [moved, blockSize](void** array) noexcept
+            {
+                if (array != nullptr && TlsSlotOf(array, 0) != nullptr && TlsSlotOf(array, moved) != nullptr)
+                {
+                    std::memcpy(TlsSlotOf(array, moved), TlsSlotOf(array, 0), blockSize);
+                }
+            },
+            [index, moved]() noexcept { *index = moved; });
+        if (!stopped)
+        {
+            return false;
+        }
+        move.Slot = moved;
+        Log.get().Info("Modules: OpenEra's own TLS moved to index {}, so a title's executable can have index 0", moved);
+        return true;
+    }
+
+    // Console executables reach their TLS through slot 0 directly rather than their TLS index, so a title's
+    // executable takes slot 0. The OS loader keeps sizing and filling slot 0's blocks from OpenEra's
+    // executable: its template becomes the title's for new threads, and running threads get it copied in.
+    bool ClaimSlotZero(std::span<const std::byte> tlsTemplate, uint32_t zeroFill)
+    {
+        if (!MoveHostTls())
+        {
+            return false;
+        }
+        const auto host = FindHostTls();
+        if (!host || tlsTemplate.size() > host->Template.size() || tlsTemplate.size() + zeroFill > host->BlockSize())
+        {
+            return false;
+        }
+        DWORD protection = 0;
+        if (VirtualProtect(host->Template.data(), host->Template.size(), PAGE_READWRITE, &protection) == FALSE)
+        {
+            return false;
+        }
+        std::ranges::copy(tlsTemplate, host->Template.begin());
+        std::ranges::fill(host->Template.subspan(tlsTemplate.size()), std::byte{0});
+        VirtualProtect(host->Template.data(), host->Template.size(), protection, &protection);
+        const size_t blockSize = host->BlockSize();
+        return WithThreadsStopped(
+            [tlsTemplate, blockSize](void** array) noexcept
+            {
+                if (array == nullptr || TlsSlotOf(array, 0) == nullptr)
+                {
+                    return;
+                }
+                const std::span block(static_cast<std::byte*>(TlsSlotOf(array, 0)), blockSize);
+                std::ranges::copy(tlsTemplate, block.begin());
+                std::ranges::fill(block.subspan(tlsTemplate.size()), std::byte{0});
+            },
+            []() noexcept {});
     }
 };
 
