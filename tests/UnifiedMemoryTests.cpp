@@ -548,3 +548,59 @@ TEST_CASE("Console GPU memory commands write unified memory", "[graphics][consol
     int result = 0;
     CHECK(UnifiedMemory::Instance().Free(memory, 0, MEM_RELEASE, result));
 }
+
+TEST_CASE("Blocks larger than one heap are made of parts the CPU sees as one range", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    // Parts of 1 MiB stand in for the 2 GiB ones, so a 3.5 MiB block has four.
+    constexpr uint64_t kPart = uint64_t{1} << 20;
+    UnifiedMemory memory(kPart);
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    constexpr uint64_t kSize = (3 * kPart) + (kPart / 2);
+    // An address limit keeps it out of mapped heaps, as a block too large for one would be.
+    auto* const block = static_cast<uint8_t*>(memory.Allocate(nullptr, kSize, k64K, uint64_t{1} << 40, false));
+    REQUIRE(block != nullptr);
+    const auto title = std::bit_cast<uint64_t>(block);
+    CHECK(memory.Stats().Allocations == 1);
+    CHECK(memory.Stats().Arenas == 4);
+
+    // One CPU range, zero-filled and writable across the part boundaries.
+    const std::span bytes(block, kSize);
+    CHECK(std::ranges::all_of(bytes, [](uint8_t value) { return value == 0; }));
+    std::ranges::fill(bytes, uint8_t{0x5A});
+    MEMORY_BASIC_INFORMATION info{};
+    REQUIRE(VirtualQuery(block + kPart - 1, &info, sizeof(info)) == sizeof(info));
+    CHECK(info.State == MEM_COMMIT);
+
+    // The GPU sees every part; resources are placed within a part, not across one.
+    for (uint64_t offset = 0; offset < kSize; offset += kPart / 2)
+    {
+        REQUIRE(memory.Translate(title + offset).has_value());
+        CHECK(memory.PoolOf(block + offset) == MemoryPool::System);
+    }
+    ComPtr<ID3D12Resource> placed;
+    uint64_t at = 0;
+    CHECK(SUCCEEDED(memory.CreatePlacedResource(title + (2 * kPart), Buffer(kPart), D3D12_RESOURCE_STATE_COMMON,
+                                                nullptr, placed, at)));
+    CHECK(*memory.Translate(title + (2 * kPart) + 0x10) == placed->GetGPUVirtualAddress() + at + 0x10);
+    CHECK(FAILED(memory.CreatePlacedResource(title + kPart - k64K, Buffer(2 * k64K), D3D12_RESOURCE_STATE_COMMON,
+                                             nullptr, placed, at)));
+    placed.Reset();
+
+    // Freed only as a whole, from its start; then every part goes.
+    int result = 0;
+    CHECK(memory.Free(block + kPart, 0, MEM_RELEASE, result));
+    CHECK(result == FALSE);
+    CHECK(memory.Free(block, 0, MEM_RELEASE, result));
+    CHECK(result == TRUE);
+    CHECK(memory.Stats().Allocations == 0);
+    CHECK(memory.Stats().Arenas == 0);
+    CHECK_FALSE(memory.Translate(title + (3 * kPart)).has_value());
+    REQUIRE(VirtualQuery(block, &info, sizeof(info)) == sizeof(info));
+    CHECK(info.State == MEM_FREE);
+    CHECK(info.RegionSize >= kSize);
+}

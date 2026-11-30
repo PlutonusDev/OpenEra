@@ -128,6 +128,7 @@ struct UnifiedMemory::Arena
     uint64_t Mapped = 0;
     uint64_t Size = 0;
     bool Dedicated = false; // Holds one block, and goes with it.
+    bool Spanning = false;  // A part of a block larger than one heap: never kept as a spare.
     ComPtr<ID3D12Heap> Heap;
     // Buffers over the whole heap, each Piece bytes but the last.
     std::vector<ComPtr<ID3D12Resource>> Backing;
@@ -148,7 +149,10 @@ struct UnifiedMemory::Arena
     return instance;
 }
 
-UnifiedMemory::UnifiedMemory() = default;
+UnifiedMemory::UnifiedMemory(uint64_t spanPart)
+    : m_spanPart(spanPart)
+{
+}
 
 // Releasing COM objects and unmapping views doesn't throw.
 [[gsl::suppress("f.6")]] UnifiedMemory::~UnifiedMemory()
@@ -388,8 +392,82 @@ bool UnifiedMemory::Back(Arena& arena, D3D12_RESOURCE_FLAGS flags)
 
 // A block that's a view of a section: carved out of a shared arena when it's small, or a section of
 // its own, and mapped into a placeholder where the title needs it.
+// A block larger than one heap can be: D3D12 refuses CPU-visible heaps of 4 GiB or more on some GPUs
+// (#155). It's sections of m_spanPart bytes each, opened as heaps of their own, with their views side by
+// side in one placeholder: one CPU range for the title, one GPU buffer per part. Each part is a block
+// of its own, tagged with the whole block's address, so placed resources and GPU addresses resolve part
+// by part.
+void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t alignment, uint64_t limit)
+{
+    void* const placeholder =
+        AllocateAt(address, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, alignment, limit);
+    if (placeholder == nullptr)
+    {
+        return nullptr;
+    }
+    const auto base = std::bit_cast<uint64_t>(placeholder);
+    std::vector<Block> parts;
+    DWORD error = ERROR_SUCCESS;
+    for (uint64_t done = 0; done < size;)
+    {
+        const uint64_t part = std::min(m_spanPart, size - done);
+        void* const at = std::bit_cast<void*>(base + done);
+        // Splits this part's range off the rest of the placeholder; the last part is what's left of it.
+        if (done + part < size && VirtualFree(at, part, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == FALSE)
+        {
+            error = GetLastError();
+            break;
+        }
+        Arena* const arena = NewSectionArena(part, true);
+        if (arena == nullptr)
+        {
+            error = GetLastError() == ERROR_SUCCESS ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
+            break;
+        }
+        arena->Spanning = true;
+        std::ignore = arena->Free.Allocate(part, kPage);
+        if (Views().MapViewOfFile3(arena->Section.get(), GetCurrentProcess(), at, 0, part, MEM_REPLACE_PLACEHOLDER,
+                                   PAGE_READWRITE, nullptr, 0) == nullptr)
+        {
+            error = GetLastError();
+            DestroyArena(arena);
+            break;
+        }
+        arena->HighWater = part;
+        ++arena->Blocks;
+        parts.push_back(Block{.Title = base + done, .Size = part, .Home = arena, .Offset = 0, .Group = base});
+        done += part;
+    }
+    if (error != ERROR_SUCCESS)
+    {
+        // Back to one placeholder, then freed.
+        for (const Block& part : parts)
+        {
+            Views().UnmapViewOfFile2(GetCurrentProcess(), std::bit_cast<void*>(part.Title), MEM_PRESERVE_PLACEHOLDER);
+            DestroyArena(part.Home);
+        }
+        VirtualFree(placeholder, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+        VirtualFree(placeholder, 0, MEM_RELEASE);
+        SetLastError(error);
+        return nullptr;
+    }
+    for (const Block& part : parts)
+    {
+        if (part.Home->Heap && !MapBlock(part))
+        {
+            ReportPartial("XMemVirtualAlloc GPU-visible", "an address the GPU couldn't map; plain memory");
+        }
+        m_blocks.emplace(part.Title, part);
+    }
+    return placeholder;
+}
+
 void* UnifiedMemory::AllocateViewed(void* address, uint64_t size, uint64_t alignment, uint64_t limit)
 {
+    if (size > m_spanPart)
+    {
+        return AllocateSpanning(address, size, alignment, limit);
+    }
     Arena* arena = nullptr;
     std::optional<uint64_t> offset;
     for (const auto& candidate : m_arenas)
@@ -437,7 +515,8 @@ void* UnifiedMemory::AllocateViewed(void* address, uint64_t size, uint64_t align
         return nullptr;
     }
     ZeroReused(*arena, *offset, size, view);
-    const Block block{.Title = std::bit_cast<uint64_t>(view), .Size = size, .Home = arena, .Offset = *offset};
+    const Block block{
+        .Title = std::bit_cast<uint64_t>(view), .Size = size, .Home = arena, .Offset = *offset, .Group = 0};
     if (arena->Heap && !MapBlock(block))
     {
         ReportPartial("XMemVirtualAlloc GPU-visible", "an address the GPU couldn't map; plain memory");
@@ -450,7 +529,7 @@ void* UnifiedMemory::AllocateViewed(void* address, uint64_t size, uint64_t align
 UnifiedMemory::Arena* UnifiedMemory::NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated)
 {
     // One buffer, so the CPU mapping is one contiguous range.
-    if (size > m_maxBuffer || (pool == MemoryPool::Video && !VideoFits(size)))
+    if (size > m_maxBuffer || size > kLargestHeap || (pool == MemoryPool::Video && !VideoFits(size)))
     {
         return nullptr;
     }
@@ -537,7 +616,7 @@ void* UnifiedMemory::AllocateMapped(uint64_t size, uint64_t alignment, MemoryPoo
     {
         return nullptr;
     }
-    const Block block{.Title = *address, .Size = size, .Home = arena, .Offset = *address - arena->Mapped};
+    const Block block{.Title = *address, .Size = size, .Home = arena, .Offset = *address - arena->Mapped, .Group = 0};
     ZeroReused(*arena, block.Offset, size, std::bit_cast<void*>(block.Title));
     if (!MapBlock(block))
     {
@@ -637,15 +716,29 @@ bool UnifiedMemory::Free(void* address, uint64_t size, uint32_t freeType, int& r
         result = FALSE;
         if ((freeType & MEM_RELEASE) != 0)
         {
-            if (title != block->Title || size != 0)
+            const uint64_t start = block->Group != 0 ? block->Group : block->Title;
+            if (title != start || size != 0)
             {
                 SetLastError(ERROR_INVALID_PARAMETER);
                 return true;
             }
             Core::LogTrace("Unified memory: freed {}", address);
-            const Block released = *block;
-            m_blocks.erase(title);
-            Release(released);
+            // A block larger than one heap goes with all its parts.
+            std::vector<Block> released;
+            if (block->Group == 0)
+            {
+                released.push_back(*block);
+                m_blocks.erase(title);
+            }
+            for (auto part = m_blocks.find(title); part != m_blocks.end() && part->second.Group == title;)
+            {
+                released.push_back(part->second);
+                part = m_blocks.erase(part);
+            }
+            for (const Block& part : released)
+            {
+                Release(part);
+            }
             result = TRUE;
         }
         else if ((freeType & MEM_DECOMMIT) != 0)
@@ -687,6 +780,11 @@ void UnifiedMemory::Release(Block block)
     }
     if (--arena->Blocks != 0)
     {
+        return;
+    }
+    if (arena->Spanning)
+    {
+        DestroyArena(arena);
         return;
     }
     // One empty arena of each kind, the largest, is kept for the next blocks. A title freeing and
@@ -825,7 +923,7 @@ uint64_t UnifiedMemory::Expose(uint64_t desktop, uint64_t size) noexcept
             VirtualFree(reserved, 0, MEM_RELEASE);
             return 0;
         }
-        m_blocks.emplace(title, Block{.Title = title, .Size = bytes, .Home = nullptr, .Offset = desktop});
+        m_blocks.emplace(title, Block{.Title = title, .Size = bytes, .Home = nullptr, .Offset = desktop, .Group = 0});
         // A larger range at an address already exposed gets its own; the first stays the shared one.
         m_exposures.try_emplace(desktop, Exposure{.Title = title, .Size = bytes, .References = 0});
         if (m_exposures.at(desktop).Title == title)
@@ -876,7 +974,7 @@ UnifiedMemory::Statistics UnifiedMemory::Stats() const
     {
         if (block.Home != nullptr)
         {
-            ++stats.Allocations;
+            stats.Allocations += block.Group == 0 || block.Group == title ? 1 : 0;
             (block.Home->Pool == MemoryPool::Video ? stats.VideoBytes : stats.SystemBytes) += block.Size;
         }
     }
