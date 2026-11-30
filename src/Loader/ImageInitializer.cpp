@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <cstddef>
 #include <cstring>
 #include <format>
@@ -15,6 +16,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
@@ -218,6 +220,13 @@ struct HostTls
     [[nodiscard]] size_t BlockSize() const noexcept { return Template.size() + ZeroFill; }
 };
 
+// Slot copies are numbered across the process, since several initialisers may write them.
+std::atomic<uint32_t>& NextSlotCopy() noexcept
+{
+    static std::atomic<uint32_t> next{0};
+    return next;
+}
+
 // Moving OpenEra's own TLS out of slot 0 happens once per process.
 struct HostTlsMoveState
 {
@@ -335,7 +344,6 @@ struct ImageInitializer::State
 
     // Slots are only touched while attaching (serialised by the manager) and on destruction.
     std::vector<Slot> Slots;
-    uint32_t NextCopy = 0;
     bool NotifierLoaded = false;
 
     // Guards Attached only. Never held while calling title code or the OS loader,
@@ -453,7 +461,8 @@ struct ImageInitializer::State
 
         std::error_code error;
         std::filesystem::create_directories(WorkDirectory, error);
-        auto path = WorkDirectory / std::format("OpenEraTlsSlot-{}-{}.dll", GetCurrentProcessId(), NextCopy++);
+        auto path =
+            WorkDirectory / std::format("OpenEraTlsSlot-{}-{}.dll", GetCurrentProcessId(), NextSlotCopy().fetch_add(1));
         if (!WriteFileBytes(path, file))
         {
             log.Warn("Modules: writing TLS slot {} failed", path.string());
@@ -542,6 +551,8 @@ struct ImageInitializer::State
 
     // OpenEra's own executable has TLS slot 0, which the OS loader always gives the executable. Its TLS moves
     // to a slot copy, carrying every thread's values over, so slot 0 can go to a title's executable. Once.
+    // A thread-local address taken before the move and still held after it points at slot 0's block; the
+    // launcher holds none across loading a title.
     bool MoveHostTls()
     {
         auto& move = HostTlsMove();
@@ -794,5 +805,39 @@ std::filesystem::path ImageInitializer::DefaultTlsSlotPath()
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), kMaxPath);
     path.resize(length);
     return std::filesystem::path(path).parent_path() / kSlotFileName;
+}
+
+bool ImageInitializer::FreeTlsSlotZero(const std::filesystem::path& tlsSlot,
+                                       const std::filesystem::path& workDirectory) noexcept
+{
+    try
+    {
+        // Copies still loaded can't be deleted, so those of processes that have ended are cleared here.
+        std::error_code error;
+        for (const auto& entry : std::filesystem::directory_iterator(workDirectory, error))
+        {
+            constexpr std::string_view kPrefix = "OpenEraTlsSlot-";
+            const std::string name = entry.path().filename().string();
+            const std::string_view rest = std::string_view(name).substr(std::min(kPrefix.size(), name.size()));
+            DWORD owner = 0;
+            if (name.starts_with(kPrefix) &&
+                std::from_chars(std::to_address(rest.begin()), std::to_address(rest.end()), owner).ec == std::errc{} &&
+                owner != GetCurrentProcessId())
+            {
+                const Handle process(OpenProcess(SYNCHRONIZE, FALSE, owner));
+                if (!process || WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0)
+                {
+                    std::filesystem::remove(entry.path(), error);
+                }
+            }
+        }
+        Logger log;
+        State state(tlsSlot, workDirectory, log);
+        return state.MoveHostTls();
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 } // namespace OpenEra::Loader

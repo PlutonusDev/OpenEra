@@ -17,6 +17,7 @@
 #include "App/TitleLauncher.h"
 #include "Core/Logger.h"
 #include "Kernel/ExitShims.h"
+#include "Loader/ImageInitializer.h"
 
 using namespace OpenEra::App;
 using OpenEra::Core::Logger;
@@ -291,11 +292,37 @@ TEST_CASE("The C runtime's exit after main returns only ends the title", "[launc
     CHECK(result.ExitCode == std::optional<uint32_t>(3));
 }
 
+// The host's own TLS leaves slot 0 before main, as openera's does, so a title's executable can have it.
+extern "C" unsigned long _tls_index; // NOLINT(readability-identifier-naming): the C runtime's.
+
+namespace
+{
+// Runs before main on purpose; the lambda catches everything.
+#pragma warning(suppress : 26426)                             // i.22: it calls a function on purpose.
+[[maybe_unused]] const bool kTlsSlotZeroFreed = []() noexcept // NOLINT(bugprone-throwing-static-initialization)
+{
+    try
+    {
+        return OpenEra::Loader::ImageInitializer::FreeTlsSlotZero(
+            OPENERA_TLS_SLOT, std::filesystem::temp_directory_path() / "OpenEraTests");
+    }
+    catch (...)
+    {
+        return false;
+    }
+}();
+
+int& HostValue() noexcept
+{
+    static thread_local int hostValue = 5;
+    return hostValue;
+}
+} // namespace
+
 TEST_CASE("A title's executable has TLS index 0, and the host keeps its own TLS", "[launcher][tls]")
 {
-    // The host's own thread-local values survive its TLS moving out of slot 0.
-    static thread_local int hostValue = 5;
-    hostValue = 9;
+    CHECK(_tls_index != 0);
+    HostValue() = 9;
     const TitleFolder folder("SlotZero");
     folder.WriteConfig("SlotZeroImage.exe");
     folder.AddImage("SlotZeroImage.exe", {});
@@ -303,9 +330,9 @@ TEST_CASE("A title's executable has TLS index 0, and the host keeps its own TLS"
     const auto result = RunTitleFolder(OptionsFor(folder), logger);
     CHECK(result.Error == LaunchError::None);
     CHECK(result.ExitCode == std::optional<uint32_t>(42));
-    CHECK(hostValue == 9);
+    CHECK(HostValue() == 9);
     int fresh = 0;
-    std::thread([&fresh] { fresh = hostValue; }).join();
+    std::thread([&fresh] { fresh = HostValue(); }).join();
     CHECK(fresh == 5);
 
     // And in openera itself.
