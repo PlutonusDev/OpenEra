@@ -49,12 +49,17 @@ public:
     // Each shared arena's size, and the largest block that's carved out of one.
     static constexpr uint64_t kArenaBytes = uint64_t{64} << 20;
     static constexpr uint64_t kLargestShared = uint64_t{16} << 20;
+    // CPU-visible heaps must be smaller than 4 GiB on some GPUs (#155); larger blocks are made of
+    // sections of kSpanPart bytes.
+    static constexpr uint64_t kLargestHeap = (uint64_t{4} << 30) - (uint64_t{1} << 16);
+    static constexpr uint64_t kSpanPart = uint64_t{2} << 30;
 
     // The process-wide instance, as console graphics memory is. Never destroyed.
     [[nodiscard]] static UnifiedMemory& Instance() noexcept;
 
-    // Allocates the address map's root table; failing that throws.
-    [[gsl::suppress("f.6")]] UnifiedMemory();
+    // Allocates the address map's root table; failing that throws. `spanPart` is the part size for blocks
+    // larger than it (smaller only in tests).
+    [[gsl::suppress("f.6")]] explicit UnifiedMemory(uint64_t spanPart = kSpanPart);
     ~UnifiedMemory();
     UnifiedMemory(const UnifiedMemory&) = delete;
     UnifiedMemory& operator=(const UnifiedMemory&) = delete;
@@ -122,10 +127,13 @@ private:
         uint64_t Size = 0;
         Arena* Home = nullptr; // Null for an exposed range.
         uint64_t Offset = 0;   // Where the block starts in its arena.
+        // A part of a block larger than one heap: the whole block's title address, on every part.
+        uint64_t Group = 0;
     };
 
     ID3D12Device* DeviceLocked();
     void* AllocateViewed(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
+    void* AllocateSpanning(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
     void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool);
     Arena* NewSectionArena(uint64_t size, bool dedicated);
     Arena* NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated);
@@ -159,5 +167,6 @@ private:
     // Sections can be opened as heaps here, and CPU-cached heaps can be made.
     bool m_sections = true;
     bool m_cachedHeaps = true;
+    uint64_t m_spanPart = kSpanPart;
 };
 } // namespace OpenEra::Graphics
