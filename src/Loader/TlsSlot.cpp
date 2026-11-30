@@ -11,9 +11,10 @@ using ThreadNotify = void (*)(unsigned long reason) noexcept;
 
 extern "C"
 {
-    // Template capacity. Never accessed: copies carry a title module's data here.
+    // Template capacity. Never accessed: copies carry a title module's data here, or OpenEra's own, which
+    // includes 64 KiB set aside for a title executable's.
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,readability-identifier-naming)
-    __declspec(thread) unsigned char OpenEraTlsSlotTemplate[0x1'0000] = {1};
+    __declspec(thread) unsigned char OpenEraTlsSlotTemplate[0x2'0000] = {1};
 }
 #pragma comment(linker, "/INCLUDE:OpenEraTlsSlotTemplate")
 #pragma comment(linker, "/INCLUDE:_tls_used") // The TLS directory, which nothing else references.

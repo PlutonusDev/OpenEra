@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <Windows.h>
@@ -288,6 +289,32 @@ TEST_CASE("The C runtime's exit after main returns only ends the title", "[launc
     CHECK(result.Error == LaunchError::None);
     CHECK(result.ExitRequested);
     CHECK(result.ExitCode == std::optional<uint32_t>(3));
+}
+
+TEST_CASE("A title's executable has TLS index 0, and the host keeps its own TLS", "[launcher][tls]")
+{
+    // The host's own thread-local values survive its TLS moving out of slot 0.
+    static thread_local int hostValue = 5;
+    hostValue = 9;
+    const TitleFolder folder("SlotZero");
+    folder.WriteConfig("SlotZeroImage.exe");
+    folder.AddImage("SlotZeroImage.exe", {});
+    Logger logger;
+    const auto result = RunTitleFolder(OptionsFor(folder), logger);
+    CHECK(result.Error == LaunchError::None);
+    CHECK(result.ExitCode == std::optional<uint32_t>(42));
+    CHECK(hostValue == 9);
+    int fresh = 0;
+    std::thread([&fresh] { fresh = hostValue; }).join();
+    CHECK(fresh == 5);
+
+    // And in openera itself.
+    const auto run =
+        RunLauncher(L"run \"" + folder.Path().wstring() + L"\" --set log.debugger=false --set \"files.overlay='" +
+                    folder.Overlay().wstring() + L"'\"");
+    INFO(run.Output);
+    CHECK(run.ExitCode == 42);
+    CHECK(run.Output.find("SlotZeroImage.exe uses TLS index 0") != std::string::npos);
 }
 
 TEST_CASE("openera logs its summary and exits with the title's code", "[launcher][exit]")
