@@ -5,7 +5,7 @@ Runs clang-tidy on the project's sources, in parallel, optionally only on what c
 .DESCRIPTION
 With -Base, checks the .cpp files changed since the merge base with that ref (committed, staged, unstaged
 or untracked), plus every .cpp file that includes a changed header, directly or through other headers.
-A change to the clang-tidy or CMake configuration, or to this script, checks everything. Without -Base,
+A change to the clang-tidy or CMake configuration, the CI workflow or this script checks everything. Without -Base,
 checks every source file.
 
 Exits 1 if clang-tidy reports anything in any file.
@@ -48,7 +48,7 @@ if ($Base)
             Where-Object { $_ } | ForEach-Object { $_ -replace '\\', '/' } | Sort-Object -Unique
         $everything = $changed | Where-Object {
             $_ -match '(^|/)(\.clang-tidy|CMakeLists\.txt)$' -or $_ -match '\.cmake$' -or
-            $_ -eq 'tools/Invoke-ClangTidy.ps1'
+            $_ -in 'tools/Invoke-ClangTidy.ps1', '.github/workflows/ci.yml'
         }
         if ($everything)
         {

@@ -73,6 +73,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # clang-tidy diffs a pull request against its base branch.
 
       - uses: actions/setup-python@v5
         with:
@@ -91,23 +93,16 @@ jobs:
           $files = git ls-files 'src/*.h' 'src/*.cpp' 'tests/*.h' 'tests/*.cpp'
           clang-format --dry-run --Werror $files
 
+      # Pull requests check the files they change (and files including a changed header); pushes to
+      # main check every file.
       - name: clang-tidy
         shell: pwsh
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
         run: |
           $tidy = (Get-Command clang-tidy).Source
           . .github/scripts/Enter-VsDevShell.ps1
           cmake -B build-tidy -G Ninja -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_CXX_COMPILER=$VsClangCl" -DOPENERA_ENABLE_CORE_CHECK=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $failed = 0
-          foreach ($file in git ls-files 'src/*.cpp' 'tests/*.cpp')
-          {
-              "::group::$file"
-              & $tidy -p build-tidy --quiet $file
-              if ($LASTEXITCODE -ne 0) { $failed++ }
-              '::endgroup::'
-          }
-          if ($failed -ne 0)
-          {
-              Write-Error "clang-tidy failed on $failed file(s)."
-              exit 1
-          }
+          ./tools/Invoke-ClangTidy.ps1 -Build build-tidy -Base $env:BASE -ClangTidy $tidy
+          exit $LASTEXITCODE

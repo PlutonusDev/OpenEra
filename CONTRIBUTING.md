@@ -99,11 +99,11 @@ cmake --build build-clang
 ctest --test-dir build-clang --output-on-failure
 ```
 
-**4. clang-tidy** on every source file, using a Clang-CL compile database:
+**4. clang-tidy**, using a Clang-CL compile database. With `-Base`, it checks only the files changed since that branch, plus files that include a changed header, as CI does for a pull request. Leave out `-Base` to check every file, as CI does on `main`:
 
 ```powershell
 cmake -B build-tidy -G Ninja -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_CXX_COMPILER=$VsClangCl" -DOPENERA_ENABLE_CORE_CHECK=OFF
-git ls-files 'src/*.cpp' 'tests/*.cpp' | ForEach-Object { clang-tidy -p build-tidy --quiet $_ }
+./tools/Invoke-ClangTidy.ps1 -Build build-tidy -Base main
 ```
 
 **5. Compatibility docs.** If you change `docs/compatibility/api-status.json`, regenerate the coverage image and the API matrix in `COMPATIBILITY.md`, then check them:
