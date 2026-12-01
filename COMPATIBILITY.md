@@ -57,7 +57,7 @@ Results are collected through the [compatibility report](https://github.com/Plut
 
 | Title | Platform | Version | Furthest point | Report |
 | :--- | :--- | :--- | :--- | :--- |
-| A retail title | Xbox Series X\|S | — | Gets through its device, resource, root signature and pipeline set-up, with its native shaders not yet translated (#56); stops at console-only device slots (#188) | #166 |
+| A retail title | Xbox Series X\|S | — | Streams its startup data and presents its first frame, empty while its shaders are untranslated (#55); stops on an engine table entry that was never filled in (#191) | #166 |
 
 ## API matrix
 
@@ -510,7 +510,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 | Category | Module | Implemented | Partial | Stubbed | Missing | Coverage |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | Direct3D 12.x | d3d12_xs | 1 | 2 | 0 | 1 | 25.0% |
-| Direct3D 12.x | xg_xs | 0 | 0 | 0 | 4 | 0.0% |
+| Direct3D 12.x | xg_xs | 2 | 0 | 0 | 2 | 50.0% |
 | Memory | xmem | 12 | 0 | 0 | 6 | 66.7% |
 | Audio | AcpHal | 0 | 0 | 0 | 10 | 0.0% |
 | Audio | chad | 0 | 0 | 0 | 5 | 0.0% |
@@ -518,7 +518,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 | Storage | XCRDAPI | 0 | 1 | 0 | 0 | 0.0% |
 | System | XFrontPanelDisplay | 0 | 0 | 0 | 1 | 0.0% |
 | Diagnostics | PIXEvt | 0 | 0 | 0 | 1 | 0.0% |
-| **Total** | | **13** | **3** | **0** | **33** | **26.5%** |
+| **Total** | | **15** | **3** | **0** | **31** | **30.6%** |
 
 ### Direct3D 12.x
 
@@ -533,14 +533,14 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 </details>
 
-<details><summary><b>xg_xs</b>: 0/4 implemented</summary>
+<details><summary><b>xg_xs</b>: 2/4 implemented</summary>
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
 | `XGComputeOptimalSwizzleMode` | ⬜ Missing | #147, #156, #162 |
 | `XGCreateTexture2DComputer` | ⬜ Missing | #147, #156, #162 |
-| `XGCreateTextureComputer` | ⬜ Missing | #166 |
-| `XGSuggestSwizzleMode` | ⬜ Missing | #166 |
+| `XGCreateTextureComputer` | ✅ Implemented | #166 |
+| `XGSuggestSwizzleMode` | ✅ Implemented | #166 |
 
 </details>
 
