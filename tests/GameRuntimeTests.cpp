@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include <Unknwn.h>
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
 
@@ -703,4 +704,30 @@ TEST_CASE("Mapped runtime interface slots reach OpenEra's implementations", "[gd
     CHECK(std::string(locale.data()).size() >= 2);
     CHECK(method.operator()<int32_t(void*, size_t, char*)>(package, 11)(package, 1, locale.data()) ==
           std::bit_cast<int32_t>(0x8007'007AU));
+}
+
+TEST_CASE("GameInputCreate gives the host's GameInput, by name and by the console's ordinal", "[gdk][gameinput]")
+{
+    ShimRegistry shims;
+    REQUIRE(RegisterGameRuntimeShims(shims));
+    const auto byName = shims.Resolve("GameInput.dll", "GameInputCreate");
+    const auto byOrdinal = shims.Resolve("gameinput", uint16_t{1});
+    REQUIRE(byName.has_value());
+    REQUIRE(byOrdinal.has_value());
+    CHECK(byName->Export->Proc == byOrdinal->Export->Proc);
+
+    using Create = HRESULT WINAPI(IUnknown**);
+    auto* const create = FromShimProc<Create>(byName->Export->Proc);
+    CHECK(create(nullptr) == E_POINTER);
+    IUnknown* gameInput = nullptr;
+    const HRESULT result = create(&gameInput);
+    if (LoadLibraryExW(L"GameInput.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) == nullptr)
+    {
+        CHECK(result == E_NOTIMPL);
+        CHECK(gameInput == nullptr);
+        return;
+    }
+    REQUIRE(SUCCEEDED(result));
+    REQUIRE(gameInput != nullptr);
+    gameInput->Release();
 }
