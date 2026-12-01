@@ -57,7 +57,7 @@ Results are collected through the [compatibility report](https://github.com/Plut
 
 | Title | Platform | Version | Furthest point | Report |
 | :--- | :--- | :--- | :--- | :--- |
-| Grand Theft Auto VI | Xbox Series X\|S | 1.0.2.1 | Starts up (with #171); stops on `GameInputCreate` (#30) | #166 |
+| Grand Theft Auto VI | Xbox Series X\|S | 1.0.2.1 | Gets through its device and descriptor heap set-up; stops at console-only device slots in its resource set-up (#182) | #166 |
 
 ## API matrix
 
@@ -85,9 +85,9 @@ A GDK runtime function counts as implemented once titles reach it: through the r
 | Direct3D 12 | ID3D12Device | 0 | 17 | 0 | 1 | 0.0% |
 | Direct3D 12 | ID3D12GraphicsCommandList | 0 | 20 | 0 | 3 | 0.0% |
 | Direct3D 12 | ID3D12CommandQueue | 0 | 3 | 0 | 0 | 0.0% |
-| Input and audio | GameInput | 0 | 0 | 0 | 12 | 0.0% |
+| Input and audio | GameInput | 1 | 0 | 0 | 11 | 8.3% |
 | Input and audio | XAudio2 | 0 | 0 | 0 | 11 | 0.0% |
-| **Total** | | **108** | **42** | **0** | **101** | **43.0%** |
+| **Total** | | **109** | **42** | **0** | **100** | **43.4%** |
 
 ### GDK runtime
 
@@ -458,11 +458,11 @@ A GDK runtime function counts as implemented once titles reach it: through the r
 
 ### Input and audio
 
-<details><summary><b>GameInput</b>: 0/12 implemented</summary>
+<details><summary><b>GameInput</b>: 1/12 implemented</summary>
 
 | Function | Status |
 | :--- | :--- |
-| `GameInputCreate` | ⬜ Missing |
+| `GameInputCreate` | ✅ Implemented |
 | `IGameInput::GetCurrentReading` | ⬜ Missing |
 | `IGameInput::GetNextReading` | ⬜ Missing |
 | `IGameInput::GetPreviousReading` | ⬜ Missing |
@@ -511,14 +511,14 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | Direct3D 12.x | d3d12_xs | 1 | 2 | 0 | 1 | 25.0% |
 | Direct3D 12.x | xg_xs | 0 | 0 | 0 | 4 | 0.0% |
-| Memory | xmem | 7 | 0 | 0 | 11 | 38.9% |
+| Memory | xmem | 12 | 0 | 0 | 6 | 66.7% |
 | Audio | AcpHal | 0 | 0 | 0 | 10 | 0.0% |
 | Audio | chad | 0 | 0 | 0 | 5 | 0.0% |
 | Audio | xapu | 0 | 0 | 0 | 5 | 0.0% |
-| Storage | XCRDAPI | 0 | 0 | 0 | 1 | 0.0% |
+| Storage | XCRDAPI | 0 | 1 | 0 | 0 | 0.0% |
 | System | XFrontPanelDisplay | 0 | 0 | 0 | 1 | 0.0% |
 | Diagnostics | PIXEvt | 0 | 0 | 0 | 1 | 0.0% |
-| **Total** | | **8** | **2** | **0** | **39** | **16.3%** |
+| **Total** | | **13** | **3** | **0** | **33** | **26.5%** |
 
 ### Direct3D 12.x
 
@@ -526,7 +526,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `D3D12XboxCreateDevice` | 🟡 Partial | #104, #147, #156, #162 |
+| `D3D12XboxCreateDevice` | 🟡 Partial | #104, #147, #156, #162, #166 |
 | `D3D12ConfigureVirtualMemoryX` | 🟡 Partial | #166 |
 | `D3D12SerializeVersionedRootSignature` | ✅ Implemented | #166 |
 | `D3D12CreateRootSignatureDeserializer` | ⬜ Missing | #172 |
@@ -546,15 +546,15 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 ### Memory
 
-<details><summary><b>xmem</b>: 7/18 implemented</summary>
+<details><summary><b>xmem</b>: 12/18 implemented</summary>
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `XMemAlloc` | ⬜ Missing | #104, #147, #156, #162, #166 |
+| `XMemAlloc` | ✅ Implemented | #104, #147, #156, #162, #166 |
 | `XMemMakeTag` | ⬜ Missing | #104, #147, #156, #162 |
 | `XMemVirtualAlloc` | ✅ Implemented | #104, #147, #156, #166 |
 | `XMemGetPhysicalMemoryLayout` | ⬜ Missing | #104, #147, #156, #162 |
-| `XMemAllocatePhysicalPages` | ✅ Implemented | #104, #147, #156 |
+| `XMemAllocatePhysicalPages` | ✅ Implemented | #104, #147, #156, #166 |
 | `XMemGetWorkingSetStatistics` | ⬜ Missing | #104, #147, #156, #162, #166 |
 | `XMemCreateWin32Heap` | ⬜ Missing | #104, #147, #156, #162 |
 | `XMemFreePhysicalPages` | ✅ Implemented | #156 |
@@ -563,10 +563,10 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 | `XMemGetWriteWatch` | ✅ Implemented | #156 |
 | `XMemResetWriteWatch` | ✅ Implemented | #156 |
 | `XMemVirtualQuery` | ⬜ Missing | #156, #162, #166 |
-| `XMemAllocDefault` | ⬜ Missing | #166 |
-| `XMemFree` | ⬜ Missing | #166 |
-| `XMemFreeDefault` | ⬜ Missing | #166 |
-| `XMemIsToolsMemAvailable` | ⬜ Missing | #166 |
+| `XMemAllocDefault` | ✅ Implemented | #166 |
+| `XMemFree` | ✅ Implemented | #166 |
+| `XMemFreeDefault` | ✅ Implemented | #166 |
+| `XMemIsToolsMemAvailable` | ✅ Implemented | #166 |
 | `XMemTransferMemory` | ⬜ Missing | #166 |
 
 </details>
@@ -620,7 +620,7 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `DStorageGetFactory` | ⬜ Missing | #104, #147, #156, #162, #166 |
+| `DStorageGetFactory` | 🟡 Partial | #104, #147, #156, #162, #166 |
 
 </details>
 

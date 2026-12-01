@@ -2,6 +2,7 @@
 // the software adapter), comparing the shims with SelectAdapter's choice.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <memory>
@@ -18,6 +19,7 @@
 #include "Graphics/AdapterSelection.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/GraphicsShims.h"
+#include "Kernel/MemoryShims.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
 
@@ -227,13 +229,19 @@ TEST_CASE("Confirmed console device slots forward to a desktop device", "[graphi
     REQUIRE(slot.operator()<HRESULT STDMETHODCALLTYPE(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(9)(
                 device, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &allocator) == S_OK);
 
-    // The console CreateCommandList: the observed blocks, the list type then zero, are forwarded.
+    // The console CreateCommandList: (type, flags, node mask, barrier batch size). Types the desktop
+    // doesn't have are refused; the flags and node mask a retail title passes are taken.
     const std::array<uint64_t, 2> zeros{};
-    const std::array<uint64_t, 2> other{2, 1};
+    const std::array<uint64_t, 2> other{5, 0};
+    const std::array<uint64_t, 2> retail{uint64_t{2} << 32, 1};
     using CreateList = HRESULT STDMETHODCALLTYPE(void*, const std::array<uint64_t, 2>*, void*, void*, REFIID, void**);
     void* list = nullptr;
     CHECK(slot.operator()<CreateList>(73)(device, &other, allocator, nullptr, __uuidof(ID3D12GraphicsCommandList),
                                           &list) == E_NOTIMPL);
+    REQUIRE(slot.operator()<CreateList>(73)(device, &retail, allocator, nullptr, __uuidof(ID3D12GraphicsCommandList),
+                                            &list) == S_OK);
+    CHECK(OpenEra::Kernel::FromShimProc<ULONG STDMETHODCALLTYPE(void*)>((*static_cast<Method* const*>(list))[2])(
+              list) == 0);
     REQUIRE(slot.operator()<CreateList>(73)(device, &zeros, allocator, nullptr, __uuidof(ID3D12GraphicsCommandList),
                                             &list) == S_OK);
     const auto* const listVtable = *static_cast<Method* const*>(list);
@@ -599,4 +607,172 @@ TEST_CASE("d3d12_xs configures virtual memory and serializes root signatures", "
     REQUIRE(serialize(&signature, &blob, &error) == S_OK);
     REQUIRE(blob);
     CHECK(blob->GetBufferSize() > 0);
+}
+
+TEST_CASE("Console device set-up: queues, custom heap properties and IDXGIDevice", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    if (FromShimProc<UINT STDMETHODCALLTYPE(void*)>(slot(device, 7))(device) == 1 &&
+        stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                          "D3D12XboxCreateDevice {189819F1-1DB6-4B57-BE54-1821339B85F7}") == 0)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+
+    // device 48: the console's queue description (type, flags, engine or pipe, queue).
+    const std::array<uint32_t, 4> queueDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, 2, 1};
+    using CreateQueue = HRESULT STDMETHODCALLTYPE(void*, const void*, REFIID, void**);
+    void* queue = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<CreateQueue>(slot(device, 48))(device, queueDesc.data(), __uuidof(ID3D12CommandQueue),
+                                                        &queue) == S_OK);
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(queue, 2))(queue) == 0);
+
+    // device 26: GetCustomHeapProperties, its result's address first.
+    D3D12_HEAP_PROPERTIES properties{.Type = D3D12_HEAP_TYPE_DEFAULT,
+                                     .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                     .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                     .CreationNodeMask = 0,
+                                     .VisibleNodeMask = 0};
+    using HeapProperties =
+        D3D12_HEAP_PROPERTIES* STDMETHODCALLTYPE(D3D12_HEAP_PROPERTIES*, void*, UINT, D3D12_HEAP_TYPE);
+    CHECK(FromShimProc<HeapProperties>(slot(device, 26))(&properties, device, 1, D3D12_HEAP_TYPE_DEFAULT) ==
+          &properties);
+    CHECK(properties.Type == D3D12_HEAP_TYPE_CUSTOM);
+
+    // IDXGIDevice, and its adapter.
+    using Query = HRESULT STDMETHODCALLTYPE(void*, REFIID, void**);
+    IDXGIDevice* dxgi = nullptr;
+    REQUIRE(FromShimProc<Query>(slot(device, 0))(device, __uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi)) ==
+            S_OK);
+    REQUIRE(dxgi != nullptr);
+    ComPtr<IDXGIAdapter> adapter;
+    CHECK(dxgi->GetAdapter(&adapter) == S_OK);
+    CHECK(adapter);
+    CHECK(dxgi->Release() == 0);
+    adapter.Reset();
+
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}
+
+namespace
+{
+// A title's allocation routines that place descriptor heaps (object type 4) in a block of its own.
+struct TitleDescriptors
+{
+    alignas(256) std::array<std::byte, 0x1000> Block{};
+    std::atomic<uint64_t> Asked{0};
+    std::atomic<int> Frees{0};
+};
+
+TitleDescriptors& Descriptors() noexcept
+{
+    static TitleDescriptors descriptors;
+    return descriptors;
+}
+
+PVOID WINAPI DescriptorAlloc(SIZE_T size, ULONG64 attributes)
+{
+    // Object type 4 (descriptor heap), allocator 128.
+    if ((attributes & 0x3FFF) != 4 || ((attributes >> 16) & 0xFF) != 128 || size > Descriptors().Block.size())
+    {
+        return nullptr;
+    }
+    Descriptors().Asked = size;
+    return Descriptors().Block.data();
+}
+
+VOID WINAPI DescriptorFree(PVOID address, ULONG64 /*attributes*/)
+{
+    if (address == Descriptors().Block.data())
+    {
+        ++Descriptors().Frees;
+    }
+}
+
+const std::array<uint64_t, 2> kDescriptorHooks = {std::bit_cast<uint64_t>(&DescriptorAlloc),
+                                                  std::bit_cast<uint64_t>(&DescriptorFree)};
+
+uint64_t DescriptorHooksLookup(const char* symbol) noexcept
+{
+    return std::string_view(symbol) == "__XMemAllocationHooks__" ? std::bit_cast<uint64_t>(kDescriptorHooks.data()) : 0;
+}
+} // namespace
+
+TEST_CASE("Console descriptor heaps start in the title's memory", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    using CreateHeap = HRESULT STDMETHODCALLTYPE(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                                          .NumDescriptors = 2,
+                                          .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                                          .NodeMask = 0};
+    OpenEra::Kernel::SetTitleExportLookup(&DescriptorHooksLookup);
+    void* heap = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    if (FromShimProc<CreateHeap>(slot(device, 14))(device, &desc, __uuidof(ID3D12DescriptorHeap), &heap) == E_NOTIMPL)
+    {
+        OpenEra::Kernel::SetTitleExportLookup(nullptr);
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    REQUIRE(heap != nullptr);
+
+    // The heap starts where the title put it, sized at the increment the title is told.
+    const auto increment = FromShimProc<UINT STDMETHODCALLTYPE(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(slot(device, 15))(
+        device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const auto start = FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(slot(heap, 9))(heap);
+    CHECK(start == std::bit_cast<uint64_t>(Descriptors().Block.data()));
+    CHECK(Descriptors().Asked == uint64_t{2} * increment);
+
+    // Views made at its handles go to the desktop heap, leaving the title's memory alone.
+    const D3D12_RENDER_TARGET_VIEW_DESC view{
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D, .Texture2D = {}};
+    using CreateView =
+        void STDMETHODCALLTYPE(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    FromShimProc<CreateView>(slot(device, 20))(device, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{start + increment});
+    CHECK(std::ranges::all_of(Descriptors().Block, [](std::byte value) { return value == std::byte{0}; }));
+
+    // Releasing the heap hands the memory back.
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(heap, 2))(heap) == 0);
+    CHECK(Descriptors().Frees == 1);
+    OpenEra::Kernel::SetTitleExportLookup(nullptr);
+
+    // device 25: a console tiling layout (0x105) and console-only flags still get a size.
+    const D3D12_RESOURCE_DESC volume{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                                     .Alignment = 0,
+                                     .Width = 64,
+                                     .Height = 64,
+                                     .DepthOrArraySize = 64,
+                                     .MipLevels = 1,
+                                     .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                                     .SampleDesc = {.Count = 1, .Quality = 0},
+                                     .Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105),
+                                     .Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x300000)};
+    D3D12_RESOURCE_ALLOCATION_INFO info{};
+    using AllocationInfo = D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE(D3D12_RESOURCE_ALLOCATION_INFO*, void*,
+                                                                             UINT, UINT, const D3D12_RESOURCE_DESC*);
+    CHECK(FromShimProc<AllocationInfo>(slot(device, 25))(&info, device, 0, 1, &volume) == &info);
+    CHECK(info.SizeInBytes != UINT64_MAX);
+    CHECK(info.SizeInBytes >= uint64_t{64} * 64 * 64 * 4);
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
