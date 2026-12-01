@@ -17,6 +17,7 @@ inline constexpr std::string_view kLogFileMode = "log.file_mode";
 inline constexpr std::string_view kLogWindow = "log.window";
 inline constexpr std::string_view kLogDebugger = "log.debugger";
 inline constexpr std::string_view kGpu = "graphics.gpu";
+inline constexpr std::string_view kShaders = "graphics.shaders";
 inline constexpr std::string_view kOverlay = "files.overlay";
 inline constexpr std::string_view kExecutable = "title.executable";
 } // namespace Setting
@@ -32,4 +33,6 @@ inline constexpr std::string_view kExecutable = "title.executable";
 // Its openera.toml overrides the user's settings for that title, and its
 // Overlay folder holds the title's writes.
 [[nodiscard]] std::filesystem::path TitleDataDirectory(std::string_view identity);
+// The title's translated shaders and the native ones runs met: <TitleDataDirectory>\Shaders.
+[[nodiscard]] std::filesystem::path ShaderCacheDirectory(std::string_view identity);
 } // namespace OpenEra::App

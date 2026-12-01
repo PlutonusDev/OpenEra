@@ -25,6 +25,8 @@
 
 #include "Core/Logger.h"
 #include "Graphics/DxgiFactory.h"
+#include "Graphics/ShaderCache.h"
+#include "Graphics/ShaderTranslator.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
 #include "Kernel/Recording.h"
@@ -211,6 +213,8 @@ struct StandIn
     std::unique_ptr<struct ListCommands> Commands;
     // Resources: the title's own memory counted for a committed resource (kResourceAllocation).
     void* TitleMemory = nullptr;
+    // Lists: the pipeline set last has no desktop pipeline (IsUntranslated), so draws and dispatches are skipped.
+    mutable std::atomic<bool> SkipWork{false};
 
     StandIn() = default;
     StandIn(const StandIn&) = delete;
@@ -1321,6 +1325,112 @@ HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT no
         { return device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created)); });
 }
 
+// A shader's bytes.
+[[gsl::suppress("bounds.1")]] std::span<const std::byte> BytesOf(const D3D12_SHADER_BYTECODE& shader) noexcept
+{
+    return shader.pShaderBytecode == nullptr
+               ? std::span<const std::byte>()
+               : std::span(static_cast<const std::byte*>(shader.pShaderBytecode), shader.BytecodeLength);
+}
+
+// Swaps a native console shader for its DXIL, if the shader cache has it or translates it now
+// (ResolveNativeShader); `kept` holds the DXIL until the pipeline is made. Native shaders reach no desktop
+// driver, whatever its GPU: handing one over can end the process in the driver. False if this one has no DXIL.
+bool ResolveShader(D3D12_SHADER_BYTECODE& shader, std::vector<std::vector<std::byte>>& kept) noexcept
+{
+    if (!IsNativeShader(BytesOf(shader)))
+    {
+        return true;
+    }
+    try
+    {
+        auto dxil = ResolveNativeShader(BytesOf(shader));
+        if (!dxil)
+        {
+            return false;
+        }
+        kept.push_back(std::move(*dxil));
+        shader = D3D12_SHADER_BYTECODE{.pShaderBytecode = kept.back().data(), .BytecodeLength = kept.back().size()};
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+// Gives the title a pipeline stand-in with no desktop pipeline, for one made from native console shaders: they
+// aren't translated to DXIL yet (#56). Lists skip the work recorded with it.
+HRESULT UntranslatedPipeline(REFIID riid, void** pipeline, std::string_view method) noexcept
+{
+    if (pipeline == nullptr)
+    {
+        return E_POINTER;
+    }
+    *pipeline = nullptr;
+    try
+    {
+        if (riid != __uuidof(ID3D12PipelineState))
+        {
+            Record(std::format("{} {}", method, FormatGuid(riid)), "asked for a console-only interface ID");
+        }
+        Record(std::format("{} native shaders", method),
+               "console GPU code, not translated to DXIL yet (#56); work using the pipeline is skipped");
+        *pipeline = Wrap(Kind::PipelineState, nullptr);
+        return S_OK;
+    }
+    catch (...)
+    {
+        return E_OUTOFMEMORY;
+    }
+}
+
+// A pipeline's creation result; one of translated shaders the desktop refused is a stand-in instead, as an
+// untranslated one is, rather than a failure the title doesn't expect.
+HRESULT OrUntranslated(REFIID riid, void** pipeline, std::string_view method, bool translated, HRESULT result) noexcept
+{
+    if (SUCCEEDED(result) || !translated)
+    {
+        return result;
+    }
+    try
+    {
+        Record(std::format("{} translated shaders refused", method), "the desktop refused their DXIL; a stand-in");
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    return UntranslatedPipeline(riid, pipeline, method);
+}
+
+// Whether `pipeline` is a stand-in UntranslatedPipeline made.
+bool IsUntranslated(const void* pipeline) noexcept
+{
+    if (!IsStandIn(pipeline))
+    {
+        return false;
+    }
+    const auto* const standIn = static_cast<const StandIn*>(pipeline);
+    return standIn->Type == Kind::PipelineState && standIn->Inner.Get() == nullptr;
+}
+
+// Whether a list's draw or dispatch is skipped for its untranslated pipeline, recording it if so.
+bool SkipsWork(const StandIn* list, std::string_view method) noexcept
+{
+    if (list == nullptr || !list->SkipWork)
+    {
+        return false;
+    }
+    try
+    {
+        Record(std::format("{} with native shaders", method), "skipped; the pipeline isn't translated yet (#56)");
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    return true;
+}
+
 // device slot 10: CreateGraphicsPipelineState. Observed as (&description, riid, out), the
 // description starting like the desktop one: root signature, then the vertex and pixel shader
 // pointer/size pairs. The desktop description is used, with our root signature unwrapped.
@@ -1336,18 +1446,29 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desktop = *desc;
     desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
-    return CreateChild<ID3D12PipelineState>(
-        Kind::PipelineState, riid, pipeline, "device::CreateGraphicsPipelineState",
-        [&](ComPtr<ID3D12PipelineState>& created)
+    std::vector<std::vector<std::byte>> kept;
+    for (const auto shader : std::array{std::ref(desktop.VS), std::ref(desktop.PS), std::ref(desktop.DS),
+                                        std::ref(desktop.HS), std::ref(desktop.GS)})
+    {
+        if (!ResolveShader(shader.get(), kept))
         {
-            const HRESULT result = device->CreateGraphicsPipelineState(&desktop, IID_PPV_ARGS(&created));
-            if (FAILED(result))
+            return UntranslatedPipeline(riid, pipeline, "device::CreateGraphicsPipelineState");
+        }
+    }
+    return OrUntranslated(
+        riid, pipeline, "device::CreateGraphicsPipelineState", !kept.empty(),
+        CreateChild<ID3D12PipelineState>(
+            Kind::PipelineState, riid, pipeline, "device::CreateGraphicsPipelineState",
+            [&](ComPtr<ID3D12PipelineState>& created)
             {
-                Record(std::format("device::CreateGraphicsPipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                       "refused by the desktop device");
-            }
-            return result;
-        });
+                const HRESULT result = device->CreateGraphicsPipelineState(&desktop, IID_PPV_ARGS(&created));
+                if (FAILED(result))
+                {
+                    Record(std::format("device::CreateGraphicsPipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                           "refused by the desktop device");
+                }
+                return result;
+            }));
 }
 
 // device slot 62: the console's CreateComputePipelineState. Observed as (&description, 0, 0, the desktop
@@ -1377,24 +1498,31 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
     }
     D3D12_COMPUTE_PIPELINE_STATE_DESC desktop = *desc;
     desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
-    return CreateChild<ID3D12PipelineState>(
-        Kind::PipelineState, riid, pipeline, "device::CreateComputePipelineState",
-        [&](ComPtr<ID3D12PipelineState>& created)
-        {
-            const HRESULT result = device->CreateComputePipelineState(&desktop, IID_PPV_ARGS(&created));
-            if (FAILED(result))
+    std::vector<std::vector<std::byte>> kept;
+    if (!ResolveShader(desktop.CS, kept))
+    {
+        return UntranslatedPipeline(riid, pipeline, "device::CreateComputePipelineState");
+    }
+    return OrUntranslated(
+        riid, pipeline, "device::CreateComputePipelineState", !kept.empty(),
+        CreateChild<ID3D12PipelineState>(
+            Kind::PipelineState, riid, pipeline, "device::CreateComputePipelineState",
+            [&](ComPtr<ID3D12PipelineState>& created)
             {
-                uint32_t magic = 0;
-                if (desktop.CS.pShaderBytecode != nullptr && desktop.CS.BytecodeLength >= sizeof(magic))
+                const HRESULT result = device->CreateComputePipelineState(&desktop, IID_PPV_ARGS(&created));
+                if (FAILED(result))
                 {
-                    std::memcpy(&magic, desktop.CS.pShaderBytecode, sizeof(magic));
+                    uint32_t magic = 0;
+                    if (desktop.CS.pShaderBytecode != nullptr && desktop.CS.BytecodeLength >= sizeof(magic))
+                    {
+                        std::memcpy(&magic, desktop.CS.pShaderBytecode, sizeof(magic));
+                    }
+                    Record(std::format("device::CreateComputePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                           std::format("refused by the desktop device; shader starts {:#010x}, {} bytes", magic,
+                                       desktop.CS.BytecodeLength));
                 }
-                Record(std::format("device::CreateComputePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                       std::format("refused by the desktop device; shader starts {:#010x}, {} bytes", magic,
-                                   desktop.CS.BytecodeLength));
-            }
-            return result;
-        });
+                return result;
+            }));
 }
 
 // resource slot 8: Map. Observed as (0, null, &out) on the upload buffers: the desktop slot.
@@ -1592,9 +1720,45 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandSignature(const StandIn* self, cons
     }
     return CreateChild<ID3D12CommandSignature>(
         Kind::CommandSignature, riid, commandSignature, "device::CreateCommandSignature",
-        [&](ComPtr<ID3D12CommandSignature>& created) noexcept
+        [&](ComPtr<ID3D12CommandSignature>& created)
         {
-            return device->CreateCommandSignature(desc, Unwrap<ID3D12RootSignature>(signature), IID_PPV_ARGS(&created));
+            // Console type 105, a single-pass dispatch: its records are the three group counts (stride 12), so
+            // it runs as a desktop dispatch.
+            constexpr uint32_t kConsoleDispatch = 105;
+            std::vector<D3D12_INDIRECT_ARGUMENT_DESC> arguments;
+            D3D12_COMMAND_SIGNATURE_DESC desktop{};
+            if (desc != nullptr)
+            {
+                desktop = *desc;
+                if (desc->pArgumentDescs != nullptr)
+                {
+                    arguments.assign(desc->pArgumentDescs, std::next(desc->pArgumentDescs, desc->NumArgumentDescs));
+                    for (auto& argument : arguments)
+                    {
+                        if (static_cast<uint32_t>(argument.Type) == kConsoleDispatch)
+                        {
+                            argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                            Record("device::CreateCommandSignature type 105",
+                                   "console single-pass dispatch; a dispatch");
+                        }
+                    }
+                    desktop.pArgumentDescs = arguments.data();
+                }
+            }
+            const HRESULT result = device->CreateCommandSignature(
+                desc == nullptr ? nullptr : &desktop, Unwrap<ID3D12RootSignature>(signature), IID_PPV_ARGS(&created));
+            if (FAILED(result) && desc != nullptr && desc->pArgumentDescs != nullptr)
+            {
+                std::string types;
+                for (const auto& argument : std::span(desc->pArgumentDescs, desc->NumArgumentDescs))
+                {
+                    types += std::format(" {}", static_cast<int>(argument.Type));
+                }
+                Record("device::CreateCommandSignature refused",
+                       std::format("stride {}, {} arguments, types{}, root signature {}", desc->ByteStride,
+                                   desc->NumArgumentDescs, types, signature != nullptr));
+            }
+            return result;
         });
 }
 
@@ -1613,6 +1777,10 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandSignature(const StandIn* self, cons
                                                                     void* arguments, UINT64 argumentOffset,
                                                                     void* counts, UINT64 countOffset) noexcept
 {
+    if (SkipsWork(self, "list::ExecuteIndirect"))
+    {
+        return;
+    }
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->ExecuteIndirect(Unwrap<ID3D12CommandSignature>(signature), count, Unwrap<ID3D12Resource>(arguments),
@@ -1727,6 +1895,24 @@ constexpr size_t SubobjectBytes(uint32_t type) noexcept
     }
 }
 
+constexpr bool IsShaderSubobject(uint32_t type) noexcept
+{
+    switch (static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(type))
+    {
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // device slot 86: the pipeline-stream CreatePipelineState (ID3D12Device2's, desktop 47), reached after a
 // QueryInterface for ID3D12Device2. Observed as (&{0xD0, stream}, the desktop ID3D12PipelineState IID, out)
 // in the mesh-shader check. The stream is copied with its root signature unwrapped and its subobject
@@ -1747,6 +1933,7 @@ constexpr size_t SubobjectBytes(uint32_t type) noexcept
     {
         // Pointer-aligned, as the stream is.
         std::vector<uint64_t> words((desc->SizeInBytes + 7) / 8);
+        std::vector<std::vector<std::byte>> kept; // DXIL for native shaders, until the pipeline is made.
         std::memcpy(words.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
         const auto stream = std::as_writable_bytes(std::span(words)).first(desc->SizeInBytes);
         for (size_t offset = 0; offset + sizeof(uint32_t) <= stream.size();)
@@ -1762,6 +1949,17 @@ constexpr size_t SubobjectBytes(uint32_t type) noexcept
             }
             const uint32_t type = *desktopType;
             std::memcpy(stream.subspan(offset).data(), &type, sizeof(type));
+            if (IsShaderSubobject(type))
+            {
+                D3D12_SHADER_BYTECODE shader{};
+                const auto value = stream.subspan(offset + sizeof(void*), sizeof(shader));
+                std::memcpy(&shader, value.data(), sizeof(shader));
+                if (!ResolveShader(shader, kept))
+                {
+                    return UntranslatedPipeline(riid, pipeline, "device::CreatePipelineState");
+                }
+                std::memcpy(value.data(), &shader, sizeof(shader));
+            }
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
             {
                 void* signature = nullptr;
@@ -1774,18 +1972,20 @@ constexpr size_t SubobjectBytes(uint32_t type) noexcept
         }
         const D3D12_PIPELINE_STATE_STREAM_DESC copied{.SizeInBytes = desc->SizeInBytes,
                                                       .pPipelineStateSubobjectStream = words.data()};
-        return CreateChild<ID3D12PipelineState>(
-            Kind::PipelineState, riid, pipeline, "device::CreatePipelineState",
-            [&](ComPtr<ID3D12PipelineState>& created)
-            {
-                const HRESULT result = device->CreatePipelineState(&copied, IID_PPV_ARGS(&created));
-                if (FAILED(result))
+        return OrUntranslated(
+            riid, pipeline, "device::CreatePipelineState", !kept.empty(),
+            CreateChild<ID3D12PipelineState>(
+                Kind::PipelineState, riid, pipeline, "device::CreatePipelineState",
+                [&](ComPtr<ID3D12PipelineState>& created)
                 {
-                    Record(std::format("device::CreatePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                           "refused by the desktop device");
-                }
-                return result;
-            });
+                    const HRESULT result = device->CreatePipelineState(&copied, IID_PPV_ARGS(&created));
+                    if (FAILED(result))
+                    {
+                        Record(std::format("device::CreatePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                               "refused by the desktop device");
+                    }
+                    return result;
+                }));
     }
     catch (...)
     {
@@ -1811,6 +2011,10 @@ constexpr size_t SubobjectBytes(uint32_t type) noexcept
 // mesh-shader check, after a QueryInterface on the list for a console interface ID.
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListDispatchMesh(const StandIn* self, UINT x, UINT y, UINT z) noexcept
 {
+    if (SkipsWork(self, "list::DispatchMesh"))
+    {
+        return;
+    }
     ComPtr<ID3D12GraphicsCommandList6> list;
     if (auto* const inner = InnerAs<ID3D12GraphicsCommandList>(self);
         inner != nullptr && SUCCEEDED(inner->QueryInterface(IID_PPV_ARGS(&list))))
@@ -2218,6 +2422,10 @@ ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, U
 // list slot 14: Dispatch (desktop slot). Observed as (4096, 1, 1).
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListDispatch(const StandIn* self, UINT x, UINT y, UINT z) noexcept
 {
+    if (SkipsWork(self, "list::Dispatch"))
+    {
+        return;
+    }
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->Dispatch(x, y, z);
@@ -2239,7 +2447,13 @@ ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, U
 // list slot 25: SetPipelineState (desktop slot). Observed with the compute pipeline-state stand-in.
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListSetPipelineState(const StandIn* self, void* pipeline) noexcept
 {
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    if (list == nullptr)
+    {
+        return;
+    }
+    self->SkipWork = IsUntranslated(pipeline);
+    if (!self->SkipWork)
     {
         list->SetPipelineState(Unwrap<ID3D12PipelineState>(pipeline));
     }
@@ -2348,6 +2562,7 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
     {
         self->Commands->Scratch.clear();
     }
+    self->SkipWork = IsUntranslated(pipeline);
     return list->Reset(Unwrap<ID3D12CommandAllocator>(allocator), Unwrap<ID3D12PipelineState>(pipeline));
 }
 
@@ -2539,6 +2754,10 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListDrawInstanced(const StandIn* self, UINT vertices, UINT instances,
                                                                   UINT firstVertex, UINT firstInstance) noexcept
 {
+    if (SkipsWork(self, "list::DrawInstanced"))
+    {
+        return;
+    }
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->DrawInstanced(vertices, instances, firstVertex, firstInstance);

@@ -929,3 +929,92 @@ TEST_CASE("Console committed resources count in the title's memory, and buffer v
     CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
+
+namespace
+{
+// A DXBC container with one DXIL part whose program header is followed by "XDAT", as the console compiler
+// stores native GPU code: 0x20-byte header, one part offset, then the part (tag, size, 24-byte header, XDAT).
+std::array<uint32_t, 18> NativeShader() noexcept
+{
+    // "DXBC", "DXIL" and "XDAT" as little-endian words.
+    constexpr uint32_t kDxbc = 0x4342'5844;
+    constexpr uint32_t kDxil = 0x4C49'5844;
+    constexpr uint32_t kXdat = 0x5441'4458;
+    std::array<uint32_t, 18> words{};
+    words.at(0) = kDxbc;
+    words.at(6) = sizeof(words); // container size
+    words.at(7) = 1;             // part count
+    words.at(8) = 0x24;          // part offset
+    words.at(9) = kDxil;
+    words.at(10) = 28;    // part size; its data starts at word 11
+    words.at(13) = kDxil; // program header: version, size, "DXIL", ...
+    words.at(17) = kXdat; // right after the 24-byte program header
+    return words;
+}
+} // namespace
+
+TEST_CASE("Native console shaders never reach the desktop driver", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    void* allocator = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    if (FromShimProc<HRESULT STDMETHODCALLTYPE(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(slot(device, 9))(
+            device, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &allocator) != S_OK)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    using OpenEra::Kernel::StubKind;
+    const auto hits = [&](const char* name) { return stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", name); };
+
+    // device 62: a compute pipeline of native code is a stand-in with no desktop pipeline.
+    const auto shader = NativeShader();
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC compute{
+        .pRootSignature = nullptr,
+        .CS = {.pShaderBytecode = shader.data(), .BytecodeLength = sizeof(shader)},
+        .NodeMask = 0,
+        .CachedPSO = {.pCachedBlob = nullptr, .CachedBlobSizeInBytes = 0},
+        .Flags = D3D12_PIPELINE_STATE_FLAG_NONE};
+    using CreateCompute =
+        HRESULT STDMETHODCALLTYPE(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, uint64_t, uint64_t, REFIID, void**);
+    void* pipeline = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<CreateCompute>(slot(device, 62))(device, &compute, 0, 0, __uuidof(ID3D12PipelineState),
+                                                          &pipeline) == S_OK);
+    REQUIRE(pipeline != nullptr);
+    CHECK(hits("device::CreateComputePipelineState native shaders") == 1);
+
+    // A list it's set on skips its dispatches.
+    const std::array<uint64_t, 2> listDesc{};
+    using CreateList = HRESULT STDMETHODCALLTYPE(void*, const std::array<uint64_t, 2>*, void*, void*, REFIID, void**);
+    void* list = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<CreateList>(slot(device, 73))(device, &listDesc, allocator, nullptr,
+                                                       __uuidof(ID3D12GraphicsCommandList), &list) == S_OK);
+    FromShimProc<void STDMETHODCALLTYPE(void*, void*)>(slot(list, 25))(list, pipeline);
+    FromShimProc<void STDMETHODCALLTYPE(void*, UINT, UINT, UINT)>(slot(list, 14))(list, 1, 1, 1);
+    CHECK(hits("list::Dispatch with native shaders") == 1);
+    CHECK(FromShimProc<HRESULT STDMETHODCALLTYPE(void*)>(slot(list, 9))(list) == S_OK);
+
+    // device 41: the console's single-pass dispatch argument (type 105) is a desktop dispatch.
+    D3D12_INDIRECT_ARGUMENT_DESC argument{};
+    argument.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(105);
+    const D3D12_COMMAND_SIGNATURE_DESC signatureDesc{
+        .ByteStride = 12, .NumArgumentDescs = 1, .pArgumentDescs = &argument, .NodeMask = 0};
+    void* signature = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    CHECK(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_COMMAND_SIGNATURE_DESC*, void*, REFIID, void**)>(
+              slot(device, 41))(device, &signatureDesc, nullptr, __uuidof(ID3D12CommandSignature), &signature) == S_OK);
+    CHECK(hits("device::CreateCommandSignature type 105") == 1);
+
+    for (void* const object : {signature, list, pipeline, allocator, device})
+    {
+        CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(object, 2))(object) == 0);
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}

@@ -57,7 +57,7 @@ Results are collected through the [compatibility report](https://github.com/Plut
 
 | Title | Platform | Version | Furthest point | Report |
 | :--- | :--- | :--- | :--- | :--- |
-| Grand Theft Auto VI | Xbox Series X\|S | 1.0.2.1 | Gets through its device, resource and root signature set-up; the NVIDIA driver fail-fasts on one of its compute shaders (#186) | #166 |
+| Grand Theft Auto VI | Xbox Series X\|S | 1.0.2.1 | Gets through its device, resource, root signature and pipeline set-up, with its native shaders not yet translated (#56); stops at console-only device slots (#188) | #166 |
 
 ## API matrix
 
