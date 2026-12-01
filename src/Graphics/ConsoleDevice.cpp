@@ -20,6 +20,7 @@
 #include <Windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <intrin.h>
 #include <wrl/client.h>
 
 #include "Core/Logger.h"
@@ -124,6 +125,10 @@ struct ListCommands
 // picked and then check the heap starts there. The title sees that address as the heap's CPU start;
 // descriptor handles in it are the same offsets into the desktop heap.
 constexpr uint64_t kDescriptorHeapAllocation = 4 | (uint64_t{128} << 16);
+// The console takes a committed resource's memory through them too, in 64 KiB pages (2 in bits 14-15): a retail
+// title registers a callback for allocator 128 that hands out such allocations from a block of its own while it
+// creates its render targets, then checks the block was used up.
+constexpr uint64_t kResourceAllocation = (uint64_t{2} << 14) | (uint64_t{128} << 16);
 
 struct DescriptorRange
 {
@@ -204,6 +209,8 @@ struct StandIn
     std::atomic<bool> ExposedAddress{false};
     // Lists: what GPU memory commands use, made on first use (ListCommands).
     std::unique_ptr<struct ListCommands> Commands;
+    // Resources: the title's own memory counted for a committed resource (kResourceAllocation).
+    void* TitleMemory = nullptr;
 
     StandIn() = default;
     StandIn(const StandIn&) = delete;
@@ -220,6 +227,10 @@ struct StandIn
         {
             DescriptorRanges::Instance().Remove(TitleAddress);
             Kernel::FreeThroughTitle(std::bit_cast<void*>(TitleAddress.load()), kDescriptorHeapAllocation);
+        }
+        if (TitleMemory != nullptr)
+        {
+            Kernel::FreeThroughTitle(TitleMemory, kResourceAllocation);
         }
     }
 };
@@ -263,6 +274,22 @@ D3D12_RESOURCE_DESC DesktopDescription(const D3D12_RESOURCE_DESC& console, std::
         }
     }
     return desktop;
+}
+
+// D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC with the sampler feedback region after it.
+D3D12_RESOURCE_DESC DesktopDescription(const D3D12_RESOURCE_DESC1& console, std::string_view method) noexcept
+{
+    return DesktopDescription(D3D12_RESOURCE_DESC{.Dimension = console.Dimension,
+                                                  .Alignment = console.Alignment,
+                                                  .Width = console.Width,
+                                                  .Height = console.Height,
+                                                  .DepthOrArraySize = console.DepthOrArraySize,
+                                                  .MipLevels = console.MipLevels,
+                                                  .Format = console.Format,
+                                                  .SampleDesc = console.SampleDesc,
+                                                  .Layout = console.Layout,
+                                                  .Flags = console.Flags},
+                              method);
 }
 
 // Titles keep state of their own inside console command lists: a test title's compute passes write 32
@@ -601,8 +628,9 @@ template <size_t Slot>
         {
             // The first hit is logged with its register arguments, which is what matches a slot to a method.
             Record(std::format("{}::slot{:03}", NameOf(self->Type), Slot),
-                   std::format("recording stand-in; arguments {}, {}, {}, {}, {}", Describe(first), Describe(second),
-                               Describe(third), Describe(fourth), Describe(fifth)));
+                   std::format("recording stand-in; arguments {}, {}, {}, {}, {}; called from {:#x}", Describe(first),
+                               Describe(second), Describe(third), Describe(fourth), Describe(fifth),
+                               std::bit_cast<uintptr_t>(_ReturnAddress())));
         }
         catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
         {
@@ -1112,18 +1140,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
         Record("device::slot133", "no desktop device, or no description");
         return E_NOTIMPL;
     }
-    // D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC with the sampler feedback region after it.
-    const D3D12_RESOURCE_DESC desc = DesktopDescription(D3D12_RESOURCE_DESC{.Dimension = desc1->Dimension,
-                                                                            .Alignment = desc1->Alignment,
-                                                                            .Width = desc1->Width,
-                                                                            .Height = desc1->Height,
-                                                                            .DepthOrArraySize = desc1->DepthOrArraySize,
-                                                                            .MipLevels = desc1->MipLevels,
-                                                                            .Format = desc1->Format,
-                                                                            .SampleDesc = desc1->SampleDesc,
-                                                                            .Layout = desc1->Layout,
-                                                                            .Flags = desc1->Flags},
-                                                        "device::CreateResourceAtAddress");
+    const D3D12_RESOURCE_DESC desc = DesktopDescription(*desc1, "device::CreateResourceAtAddress");
     if (UnifiedMemory::Instance().Translate(address))
     {
         return DeviceCreatePlacedResourceX(self, address, &desc, D3D12_RESOURCE_STATE_COMMON, clear, riid, resource);
@@ -1157,6 +1174,38 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
     if (SUCCEEDED(created) && resource != nullptr && *resource != nullptr)
     {
         static_cast<StandIn*>(*resource)->TitleAddress.store(address);
+    }
+    return created;
+}
+
+// device slot 127: CreateCommittedResource3 (ID3D12Device10's), (heap properties, heap flags,
+// D3D12_RESOURCE_DESC1, initial barrier layout, clear value, protected session, castable format count and
+// formats, riid, out). Observed in a retail title's texture set-up with the desktop ID3D12Resource IID. It's
+// created as at slot 27, in COMMON as at slot 133.
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource3(
+    const StandIn* self, const D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC1* desc1,
+    UINT /*layout*/, const D3D12_CLEAR_VALUE* clear, const void* session, UINT castableCount,
+    const DXGI_FORMAT* /*castable*/, REFIID riid, void** resource) noexcept
+{
+    if (desc1 == nullptr)
+    {
+        Record("device::slot127", "no description");
+        return E_INVALIDARG;
+    }
+    if (session != nullptr || castableCount != 0)
+    {
+        Record("device::CreateCommittedResource3", "protected session or castable formats; not used");
+    }
+    const D3D12_RESOURCE_DESC desc = DesktopDescription(*desc1, "device::CreateCommittedResource3");
+    const bool cleared =
+        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    const HRESULT created = DeviceCreateCommittedResource(self, heap, flags, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                          cleared ? clear : nullptr, riid, resource);
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (SUCCEEDED(created) && device != nullptr && resource != nullptr && *resource != nullptr)
+    {
+        const uint64_t bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+        static_cast<StandIn*>(*resource)->TitleMemory = Kernel::AllocateThroughTitle(bytes, kResourceAllocation);
     }
     return created;
 }
@@ -1199,6 +1248,60 @@ DeviceCreateShaderResourceView(const StandIn* self, void* resource, const D3D12_
     {
         device->CreateShaderResourceView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
     }
+}
+
+// The view description device slot 70 takes: a D3D12_SHADER_RESOURCE_VIEW_DESC, then the buffer's GPU address.
+struct alignas(8) ConsoleBufferView
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC View;
+    D3D12_GPU_VIRTUAL_ADDRESS Address;
+};
+static_assert(sizeof(ConsoleBufferView) == 0x30);
+
+// device slot 70: a buffer view by GPU address, (buffer description, ConsoleBufferView, handle). Observed in a
+// retail title as a raw R32_TYPELESS view, the address its resource's GPU address, written to its shader-visible
+// heap. The desktop views a resource, so the view is of the unified memory buffer behind the address.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
+DeviceCreateShaderResourceViewAtAddress(const StandIn* self, const D3D12_RESOURCE_DESC* /*buffer*/,
+                                        const ConsoleBufferView* view, D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    constexpr std::string_view kMethod = "device::CreateShaderResourceViewAtAddress";
+    auto* const device = InnerAs<ID3D12Device>(self);
+    const auto desktop = DesktopHandle(handle, kMethod);
+    if (device == nullptr || view == nullptr || !desktop)
+    {
+        return;
+    }
+    if (view->View.ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
+    {
+        Record(kMethod, "not a buffer view; nothing written");
+        return;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc = view->View;
+    // Raw views count 4-byte elements; typed views' element sizes aren't known here, so they must start at 0.
+    constexpr uint64_t kRawElement = 4;
+    uint64_t element = desc.Buffer.StructureByteStride;
+    if (element == 0 && (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0)
+    {
+        element = kRawElement;
+    }
+    const uint64_t start = view->Address + (desc.Buffer.FirstElement * element);
+    const uint64_t bytes = std::max<uint64_t>(desc.Buffer.NumElements * element, 1);
+    const auto range = UnifiedMemory::Instance().BufferAt(start, bytes);
+    if (!range || (range->Offset != 0 && (element == 0 || range->Offset % element != 0)))
+    {
+        try
+        {
+            Record(kMethod, std::format("{:#x} isn't in GPU-visible memory a view can start at; nothing written",
+                                        view->Address));
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+        return;
+    }
+    desc.Buffer.FirstElement = element == 0 ? 0 : range->Offset / element;
+    device->CreateShaderResourceView(range->Buffer.Get(), &desc, *desktop);
 }
 
 // device slot 16: CreateRootSignature. Observed as (0, a blob starting "DXBC", its size, riid, out):
@@ -1281,8 +1384,14 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
             const HRESULT result = device->CreateComputePipelineState(&desktop, IID_PPV_ARGS(&created));
             if (FAILED(result))
             {
+                uint32_t magic = 0;
+                if (desktop.CS.pShaderBytecode != nullptr && desktop.CS.BytecodeLength >= sizeof(magic))
+                {
+                    std::memcpy(&magic, desktop.CS.pShaderBytecode, sizeof(magic));
+                }
                 Record(std::format("device::CreateComputePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                       "refused by the desktop device");
+                       std::format("refused by the desktop device; shader starts {:#010x}, {} bytes", magic,
+                                   desktop.CS.BytecodeLength));
             }
             return result;
         });
@@ -2494,6 +2603,18 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
 HRESULT STDMETHODCALLTYPE QueuePresent(StandIn* self, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
                                        uint64_t fifth) noexcept;
 
+// slot 6 of every object: ID3D12Object::SetName. Observed on root signatures and pipeline states with a
+// UTF-16 name.
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE ObjectSetName(const StandIn* self, LPCWSTR name) noexcept
+{
+    ComPtr<ID3D12Object> object;
+    if (self == nullptr || !self->Inner || FAILED(self->Inner.As(&object)))
+    {
+        return S_OK;
+    }
+    return object->SetName(name);
+}
+
 template <typename Function>
 [[gsl::suppress("type.1")]] SlotFunction AsSlot(Function* function) noexcept
 {
@@ -2504,6 +2625,7 @@ template <typename Function>
 Vtable MakeVtable(Kind kind) noexcept
 {
     Vtable table = MakeRecordingVtable(std::make_index_sequence<kRecordedSlots>{});
+    table.at(6) = AsSlot(&ObjectSetName);
     if (kind == Kind::Device)
     {
         table.at(8) = AsSlot(&DeviceCreateCommandQueue);
@@ -2528,6 +2650,8 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(39) = AsSlot(&DeviceCreateQueryHeap);
         table.at(44) = AsSlot(&DeviceCreatePlacedResourceX);
         table.at(133) = AsSlot(&DeviceCreateResourceAtAddress);
+        table.at(127) = AsSlot(&DeviceCreateCommittedResource3);
+        table.at(70) = AsSlot(&DeviceCreateShaderResourceViewAtAddress);
         table.at(62) = AsSlot(&DeviceCreateComputePipelineStateConsole);
         table.at(7) = AsSlot(&DeviceGetNodeCount);
         table.at(21) = AsSlot(&DeviceCreateDepthStencilView);
@@ -2920,22 +3044,61 @@ HRESULT WINAPI D3D12XboxCreateDeviceShim(IUnknown* /*adapter*/, const void* /*pa
     return S_OK;
 }
 
-// The desktop export of the same name, which the console one shares. Formatting the note may throw; it's
-// caught.
+// A root signature description's flags, whichever version it is.
+D3D12_ROOT_SIGNATURE_FLAGS& RootSignatureFlags(D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc) noexcept
+{
+    switch (desc.Version)
+    {
+    case D3D_ROOT_SIGNATURE_VERSION_1_0:
+        return desc.Desc_1_0.Flags;
+    case D3D_ROOT_SIGNATURE_VERSION_1_1:
+        return desc.Desc_1_1.Flags;
+    default:
+        return desc.Desc_1_2.Flags;
+    }
+}
+
+// The desktop export of the same name, which the console one shares. Console root signatures carry flags in
+// the top byte (0x01000000 and 0x02000000 observed, in a retail title's version 1.2 signatures) that the
+// desktop refuses; they're dropped. Formatting the notes may throw; it's caught.
 [[gsl::suppress("f.6")]] HRESULT WINAPI D3D12SerializeVersionedRootSignatureShim(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc, ID3DBlob** blob, ID3DBlob** error) noexcept
 {
-    const HRESULT result = D3D12SerializeVersionedRootSignature(desc, blob, error);
-    if (FAILED(result))
+    if (desc == nullptr)
     {
-        try
+        return D3D12SerializeVersionedRootSignature(desc, blob, error);
+    }
+    constexpr uint32_t kConsoleFlags = 0xFF00'0000;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desktop = *desc;
+    D3D12_ROOT_SIGNATURE_FLAGS& flags = RootSignatureFlags(desktop);
+    const uint32_t console = static_cast<uint32_t>(flags) & kConsoleFlags;
+    flags &= static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(~kConsoleFlags);
+    ComPtr<ID3DBlob> message;
+    const HRESULT result = D3D12SerializeVersionedRootSignature(&desktop, blob, message.GetAddressOf());
+    try
+    {
+        if (console != 0)
         {
+            RecordArguments(std::format("D3D12SerializeVersionedRootSignature flags {:#x}", console),
+                            "console-only; dropped");
+        }
+        if (FAILED(result))
+        {
+            std::string reason;
+            if (message && message->GetBufferSize() != 0)
+            {
+                reason.assign(static_cast<const char*>(message->GetBufferPointer()), message->GetBufferSize() - 1);
+            }
             RecordArguments("D3D12SerializeVersionedRootSignature",
-                            std::format("{:#x} from the desktop", std::bit_cast<uint32_t>(result)));
+                            std::format("{:#x} from the desktop: {}", std::bit_cast<uint32_t>(result), reason));
         }
-        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
-        {
-        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    if (error != nullptr)
+    {
+        *error = message.Detach();
     }
     return result;
 }
