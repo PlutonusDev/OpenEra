@@ -36,6 +36,7 @@ add_executable(OpenEraTests
     RangeAllocatorTests.cpp
     RunReportTests.cpp
     ProcessImageTests.cpp
+    ShaderCacheTests.cpp
     ShimModuleTests.cpp
     StubRegistryTests.cpp
     ThreadShimTests.cpp

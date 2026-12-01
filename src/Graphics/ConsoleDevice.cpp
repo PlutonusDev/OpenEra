@@ -25,6 +25,8 @@
 
 #include "Core/Logger.h"
 #include "Graphics/DxgiFactory.h"
+#include "Graphics/ShaderCache.h"
+#include "Graphics/ShaderTranslator.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
 #include "Kernel/Recording.h"
@@ -1323,52 +1325,38 @@ HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT no
         { return device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created)); });
 }
 
-// Whether a shader is a native console program: a DXBC container whose DXIL part has "XDAT", the console
-// compiler's index of native GPU code, right after its 24-byte program header where LLVM bitcode would be.
-// No desktop driver takes these, whatever its GPU, and handing one over can end the process in the driver.
-[[gsl::suppress("bounds.1")]] bool IsNativeShader(const D3D12_SHADER_BYTECODE& shader) noexcept
+// A shader's bytes.
+[[gsl::suppress("bounds.1")]] std::span<const std::byte> BytesOf(const D3D12_SHADER_BYTECODE& shader) noexcept
 {
-    constexpr size_t kHeaderBytes = 0x20;
-    constexpr size_t kProgramHeaderBytes = 24;
-    if (shader.pShaderBytecode == nullptr || shader.BytecodeLength < kHeaderBytes)
+    return shader.pShaderBytecode == nullptr
+               ? std::span<const std::byte>()
+               : std::span(static_cast<const std::byte*>(shader.pShaderBytecode), shader.BytecodeLength);
+}
+
+// Swaps a native console shader for its DXIL, if the shader cache has it or translates it now
+// (ResolveNativeShader); `kept` holds the DXIL until the pipeline is made. Native shaders reach no desktop
+// driver, whatever its GPU: handing one over can end the process in the driver. False if this one has no DXIL.
+bool ResolveShader(D3D12_SHADER_BYTECODE& shader, std::vector<std::vector<std::byte>>& kept) noexcept
+{
+    if (!IsNativeShader(BytesOf(shader)))
     {
-        return false;
+        return true;
     }
-    const std::span bytes(static_cast<const std::byte*>(shader.pShaderBytecode), shader.BytecodeLength);
-    const auto u32 = [&](size_t offset) noexcept -> std::optional<uint32_t>
+    try
     {
-        if (offset > bytes.size() || bytes.size() - offset < sizeof(uint32_t))
-        {
-            return std::nullopt;
-        }
-        uint32_t value = 0;
-        std::memcpy(&value, bytes.subspan(offset).data(), sizeof(value));
-        return value;
-    };
-    // "DXBC", "DXIL" and "XDAT" as little-endian words.
-    constexpr uint32_t kDxbc = 0x4342'5844;
-    constexpr uint32_t kDxil = 0x4C49'5844;
-    constexpr uint32_t kXdat = 0x5441'4458;
-    const auto parts = u32(0x1C);
-    if (u32(0) != kDxbc || !parts)
-    {
-        return false;
-    }
-    for (size_t part = 0; part < *parts; ++part)
-    {
-        const auto offset = u32(kHeaderBytes + (part * sizeof(uint32_t)));
-        if (!offset)
+        auto dxil = ResolveNativeShader(BytesOf(shader));
+        if (!dxil)
         {
             return false;
         }
-        if (u32(*offset) == kDxil)
-        {
-            // The part's data follows its tag and size.
-            constexpr size_t kPartHeaderBytes = 8;
-            return u32(static_cast<size_t>(*offset) + kPartHeaderBytes + kProgramHeaderBytes) == kXdat;
-        }
+        kept.push_back(std::move(*dxil));
+        shader = D3D12_SHADER_BYTECODE{.pShaderBytecode = kept.back().data(), .BytecodeLength = kept.back().size()};
+        return true;
     }
-    return false;
+    catch (...)
+    {
+        return false;
+    }
 }
 
 // Gives the title a pipeline stand-in with no desktop pipeline, for one made from native console shaders: they
@@ -1395,6 +1383,24 @@ HRESULT UntranslatedPipeline(REFIID riid, void** pipeline, std::string_view meth
     {
         return E_OUTOFMEMORY;
     }
+}
+
+// A pipeline's creation result; one of translated shaders the desktop refused is a stand-in instead, as an
+// untranslated one is, rather than a failure the title doesn't expect.
+HRESULT OrUntranslated(REFIID riid, void** pipeline, std::string_view method, bool translated, HRESULT result) noexcept
+{
+    if (SUCCEEDED(result) || !translated)
+    {
+        return result;
+    }
+    try
+    {
+        Record(std::format("{} translated shaders refused", method), "the desktop refused their DXIL; a stand-in");
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    return UntranslatedPipeline(riid, pipeline, method);
 }
 
 // Whether `pipeline` is a stand-in UntranslatedPipeline made.
@@ -1438,24 +1444,31 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
         Record("device::slot010", "no desktop device, or no description");
         return E_NOTIMPL;
     }
-    if (std::ranges::any_of(std::array{desc->VS, desc->PS, desc->DS, desc->HS, desc->GS}, &IsNativeShader))
-    {
-        return UntranslatedPipeline(riid, pipeline, "device::CreateGraphicsPipelineState");
-    }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desktop = *desc;
     desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
-    return CreateChild<ID3D12PipelineState>(
-        Kind::PipelineState, riid, pipeline, "device::CreateGraphicsPipelineState",
-        [&](ComPtr<ID3D12PipelineState>& created)
+    std::vector<std::vector<std::byte>> kept;
+    for (const auto shader : std::array{std::ref(desktop.VS), std::ref(desktop.PS), std::ref(desktop.DS),
+                                        std::ref(desktop.HS), std::ref(desktop.GS)})
+    {
+        if (!ResolveShader(shader.get(), kept))
         {
-            const HRESULT result = device->CreateGraphicsPipelineState(&desktop, IID_PPV_ARGS(&created));
-            if (FAILED(result))
+            return UntranslatedPipeline(riid, pipeline, "device::CreateGraphicsPipelineState");
+        }
+    }
+    return OrUntranslated(
+        riid, pipeline, "device::CreateGraphicsPipelineState", !kept.empty(),
+        CreateChild<ID3D12PipelineState>(
+            Kind::PipelineState, riid, pipeline, "device::CreateGraphicsPipelineState",
+            [&](ComPtr<ID3D12PipelineState>& created)
             {
-                Record(std::format("device::CreateGraphicsPipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                       "refused by the desktop device");
-            }
-            return result;
-        });
+                const HRESULT result = device->CreateGraphicsPipelineState(&desktop, IID_PPV_ARGS(&created));
+                if (FAILED(result))
+                {
+                    Record(std::format("device::CreateGraphicsPipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                           "refused by the desktop device");
+                }
+                return result;
+            }));
 }
 
 // device slot 62: the console's CreateComputePipelineState. Observed as (&description, 0, 0, the desktop
@@ -1483,30 +1496,33 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
         {
         }
     }
-    if (IsNativeShader(desc->CS))
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desktop = *desc;
+    desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
+    std::vector<std::vector<std::byte>> kept;
+    if (!ResolveShader(desktop.CS, kept))
     {
         return UntranslatedPipeline(riid, pipeline, "device::CreateComputePipelineState");
     }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desktop = *desc;
-    desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
-    return CreateChild<ID3D12PipelineState>(
-        Kind::PipelineState, riid, pipeline, "device::CreateComputePipelineState",
-        [&](ComPtr<ID3D12PipelineState>& created)
-        {
-            const HRESULT result = device->CreateComputePipelineState(&desktop, IID_PPV_ARGS(&created));
-            if (FAILED(result))
+    return OrUntranslated(
+        riid, pipeline, "device::CreateComputePipelineState", !kept.empty(),
+        CreateChild<ID3D12PipelineState>(
+            Kind::PipelineState, riid, pipeline, "device::CreateComputePipelineState",
+            [&](ComPtr<ID3D12PipelineState>& created)
             {
-                uint32_t magic = 0;
-                if (desktop.CS.pShaderBytecode != nullptr && desktop.CS.BytecodeLength >= sizeof(magic))
+                const HRESULT result = device->CreateComputePipelineState(&desktop, IID_PPV_ARGS(&created));
+                if (FAILED(result))
                 {
-                    std::memcpy(&magic, desktop.CS.pShaderBytecode, sizeof(magic));
+                    uint32_t magic = 0;
+                    if (desktop.CS.pShaderBytecode != nullptr && desktop.CS.BytecodeLength >= sizeof(magic))
+                    {
+                        std::memcpy(&magic, desktop.CS.pShaderBytecode, sizeof(magic));
+                    }
+                    Record(std::format("device::CreateComputePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                           std::format("refused by the desktop device; shader starts {:#010x}, {} bytes", magic,
+                                       desktop.CS.BytecodeLength));
                 }
-                Record(std::format("device::CreateComputePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                       std::format("refused by the desktop device; shader starts {:#010x}, {} bytes", magic,
-                                   desktop.CS.BytecodeLength));
-            }
-            return result;
-        });
+                return result;
+            }));
 }
 
 // resource slot 8: Map. Observed as (0, null, &out) on the upload buffers: the desktop slot.
@@ -1917,6 +1933,7 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
     {
         // Pointer-aligned, as the stream is.
         std::vector<uint64_t> words((desc->SizeInBytes + 7) / 8);
+        std::vector<std::vector<std::byte>> kept; // DXIL for native shaders, until the pipeline is made.
         std::memcpy(words.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
         const auto stream = std::as_writable_bytes(std::span(words)).first(desc->SizeInBytes);
         for (size_t offset = 0; offset + sizeof(uint32_t) <= stream.size();)
@@ -1935,11 +1952,13 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
             if (IsShaderSubobject(type))
             {
                 D3D12_SHADER_BYTECODE shader{};
-                std::memcpy(&shader, stream.subspan(offset + sizeof(void*), sizeof(shader)).data(), sizeof(shader));
-                if (IsNativeShader(shader))
+                const auto value = stream.subspan(offset + sizeof(void*), sizeof(shader));
+                std::memcpy(&shader, value.data(), sizeof(shader));
+                if (!ResolveShader(shader, kept))
                 {
                     return UntranslatedPipeline(riid, pipeline, "device::CreatePipelineState");
                 }
+                std::memcpy(value.data(), &shader, sizeof(shader));
             }
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
             {
@@ -1953,18 +1972,20 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
         }
         const D3D12_PIPELINE_STATE_STREAM_DESC copied{.SizeInBytes = desc->SizeInBytes,
                                                       .pPipelineStateSubobjectStream = words.data()};
-        return CreateChild<ID3D12PipelineState>(
-            Kind::PipelineState, riid, pipeline, "device::CreatePipelineState",
-            [&](ComPtr<ID3D12PipelineState>& created)
-            {
-                const HRESULT result = device->CreatePipelineState(&copied, IID_PPV_ARGS(&created));
-                if (FAILED(result))
+        return OrUntranslated(
+            riid, pipeline, "device::CreatePipelineState", !kept.empty(),
+            CreateChild<ID3D12PipelineState>(
+                Kind::PipelineState, riid, pipeline, "device::CreatePipelineState",
+                [&](ComPtr<ID3D12PipelineState>& created)
                 {
-                    Record(std::format("device::CreatePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                           "refused by the desktop device");
-                }
-                return result;
-            });
+                    const HRESULT result = device->CreatePipelineState(&copied, IID_PPV_ARGS(&created));
+                    if (FAILED(result))
+                    {
+                        Record(std::format("device::CreatePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
+                               "refused by the desktop device");
+                    }
+                    return result;
+                }));
     }
     catch (...)
     {

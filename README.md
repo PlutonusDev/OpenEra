@@ -135,6 +135,16 @@ Both are written as the title runs, so they survive a crash, a hang you end your
 
 The log names each start-up step as it begins: TLS callbacks, `DllMain` calls and the entry point. While a title runs it adds a "still running" line at 10, 30 and 60 seconds, then every 5 minutes. So a log that stops shows where. The newest 10 reports per title are kept. Attach both files to a [compatibility report](https://github.com/PlutonusDev/OpenEra/issues/new?template=compatibility_report.yml).
 
+#### Shaders
+
+Series X|S titles ship their shaders as native console GPU code, which no desktop driver takes. OpenEra never hands that code to the driver, on any GPU. It uses DXIL translated from it and kept per title in `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders`, keyed by each shader's SHA-256. Until a shader is translated, the work that uses it is skipped. Translating console GPU code is [#56](https://github.com/PlutonusDev/OpenEra/issues/56), so for now every shader is still skipped.
+
+- **`--shaders runtime`** (the default): uses what's translated, and translates the rest as the title creates its pipelines, keeping the results for next time.
+- **`--shaders cache`:** uses only what's already translated, so nothing is translated while the title runs.
+- **`--shaders off`:** translates and uses nothing.
+
+`openera bake <title folder>` translates ahead of time, on one thread per processor (`--jobs <n>` to change that). It works through the shaders earlier runs of the title met. `--scan` also looks through the title's files for shaders stored uncompressed; shaders in compressed archives are only met by running the title.
+
 #### Settings
 
 Every option is also a setting, so you don't have to repeat it. Settings come from, in order (later ones win):
@@ -152,6 +162,7 @@ file_mode = "truncate"   # or "append"
 
 [graphics]
 gpu = "nvidia"
+shaders = "cache"        # or "runtime" (the default) or "off"
 ```
 
 `openera config [<title folder>]` lists every setting with its description, current value and where that value came from. A bad value is reported with its file and line, and the previous value is kept. The files use a subset of TOML: tables, `key = value`, strings, integers, floats, booleans and comments.

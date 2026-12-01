@@ -7,6 +7,10 @@ add_library(OpenEraGraphics STATIC
     GraphicsShims.cpp
     ConsoleDevice.h
     ConsoleDevice.cpp
+    ShaderCache.h
+    ShaderCache.cpp
+    ShaderTranslator.h
+    ShaderTranslator.cpp
     GpuAddressMap.h
     GpuAddressMap.cpp
     UnifiedMemory.h
@@ -20,5 +24,6 @@ target_link_libraries(OpenEraGraphics
     PRIVATE
         OpenEra::CompileOptions
         OpenEra::CoreCheck
+        bcrypt
         dxgi
         d3d12)
