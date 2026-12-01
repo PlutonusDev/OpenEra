@@ -275,6 +275,64 @@ PhysicalMemory::Region* PhysicalMemory::RegionOf(uint64_t address) const
     return address - region->Base < region->Size ? region : nullptr;
 }
 
+void* PhysicalMemory::Adopt(void* address, uint64_t size, uint64_t entryBytes, bool readOnly)
+{
+    const auto base = std::bit_cast<uint64_t>(address);
+    MEMORY_BASIC_INFORMATION info{};
+    if (!Supported() || size == 0 || (entryBytes != kPageBytes && entryBytes != kPageBytes * kClusterPages) ||
+        base % entryBytes != 0 || size % entryBytes != 0 || VirtualQuery(address, &info, sizeof(info)) == 0 ||
+        info.State != MEM_RESERVE || info.AllocationBase != address || info.RegionSize != size)
+    {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return nullptr;
+    }
+    const std::scoped_lock lock(m_mutex);
+    if (RegionOf(base) != nullptr)
+    {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return nullptr;
+    }
+    auto region = std::make_unique<Region>();
+    region->Base = base;
+    region->Size = size;
+    region->EntryBytes = entryBytes;
+    region->ReadOnly = readOnly;
+    region->Entries.assign(size / entryBytes, size == entryBytes ? EntryState::Placeholder : EntryState::Unsplit);
+    m_regions.emplace(base, std::move(region));
+    return address;
+}
+
+// Titles also reserve placeholders themselves (VirtualAlloc2 with MEM_RESERVE_PLACEHOLDER, through
+// XMemVirtualAlloc), split them with VirtualFree and map pages into the pieces: a retail title does for its
+// descriptor memory. Such a piece becomes a reservation of 64 KiB entries the first time pages are mapped
+// into it. Called with the lock held.
+PhysicalMemory::Region* PhysicalMemory::RegionOrPlaceholder(uint64_t address)
+{
+    if (Region* const region = RegionOf(address))
+    {
+        return region;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(std::bit_cast<void*>(address), &info, sizeof(info)) == 0 || info.State != MEM_RESERVE)
+    {
+        return nullptr;
+    }
+    const auto base = std::bit_cast<uint64_t>(info.AllocationBase);
+    MEMORY_BASIC_INFORMATION piece{};
+    if (VirtualQuery(info.AllocationBase, &piece, sizeof(piece)) == 0 || piece.State != MEM_RESERVE ||
+        base % kPageBytes != 0 || piece.RegionSize % kPageBytes != 0)
+    {
+        return nullptr;
+    }
+    auto region = std::make_unique<Region>();
+    region->Base = base;
+    region->Size = piece.RegionSize;
+    region->EntryBytes = kPageBytes;
+    region->Entries.assign(piece.RegionSize / kPageBytes,
+                           piece.RegionSize == kPageBytes ? EntryState::Placeholder : EntryState::Unsplit);
+    return m_regions.emplace(base, std::move(region)).first->second.get();
+}
+
 bool PhysicalMemory::Owns(const void* address) const
 {
     const std::scoped_lock lock(m_mutex);
@@ -330,7 +388,7 @@ bool PhysicalMemory::Map(void* address, uint64_t count, std::span<const uint64_t
 {
     const std::scoped_lock lock(m_mutex);
     const auto at = std::bit_cast<uint64_t>(address);
-    Region* const region = RegionOf(at);
+    Region* const region = RegionOrPlaceholder(at);
     if (region == nullptr || (at - region->Base) % region->EntryBytes != 0 ||
         count > region->Entries.size() - ((at - region->Base) / region->EntryBytes) ||
         (!pages.empty() && pages.size() < count))
@@ -361,7 +419,7 @@ bool PhysicalMemory::MapScatter(std::span<void* const> addresses, std::span<cons
     for (size_t index = 0; index < addresses.size(); ++index)
     {
         const auto at = std::bit_cast<uint64_t>(addresses.subspan(index).front());
-        Region* const region = RegionOf(at);
+        Region* const region = RegionOrPlaceholder(at);
         if (region == nullptr || (at - region->Base) % region->EntryBytes != 0)
         {
             SetLastError(ERROR_INVALID_PARAMETER);

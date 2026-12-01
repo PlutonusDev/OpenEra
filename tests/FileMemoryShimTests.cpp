@@ -229,9 +229,9 @@ TEST_CASE("Undocumented VirtualAlloc bits are split off", "[memory]")
     CHECK(plain.UnknownProtection == 0);
 
     const auto odd =
-        SanitizeVirtualAllocFlags(MEM_COMMIT | 0x0000'4000U, PAGE_READWRITE | PAGE_WRITECOMBINE | 0x0008'0000U);
+        SanitizeVirtualAllocFlags(MEM_COMMIT | 0x0000'0800U, PAGE_READWRITE | PAGE_WRITECOMBINE | 0x0008'0000U);
     CHECK(odd.AllocationType == MEM_COMMIT);
-    CHECK(odd.UnknownAllocationType == 0x4000U);
+    CHECK(odd.UnknownAllocationType == 0x800U);
     CHECK(odd.Protection == (PAGE_READWRITE | PAGE_WRITECOMBINE));
     CHECK(odd.UnknownProtection == 0x8'0000U);
 }
@@ -255,7 +255,7 @@ TEST_CASE("VirtualAlloc succeeds for large pages and undocumented flags", "[memo
         CHECK(VirtualFree(memory, 0, MEM_RELEASE));
     }
 
-    void* const odd = virtualAlloc(nullptr, 0x1'0000, MEM_COMMIT | MEM_RESERVE | 0x4000U, PAGE_READWRITE);
+    void* const odd = virtualAlloc(nullptr, 0x1'0000, MEM_COMMIT | MEM_RESERVE | 0x800U, PAGE_READWRITE);
     REQUIRE(odd != nullptr);
     MEMORY_BASIC_INFORMATION info{};
     REQUIRE(VirtualQuery(odd, &info, sizeof(info)) == sizeof(info));

@@ -12,6 +12,8 @@ namespace OpenEra::Kernel
 namespace
 {
 constexpr std::wstring_view kDeletedFile = L".openera-deleted";
+// Where the console's T: drive lives, in the overlay only.
+constexpr std::wstring_view kTempDirectory = L".openera-temp";
 constexpr std::wstring_view kLongPathPrefix = L"\\\\?\\";
 
 std::atomic<TitleFileSystem*>& ActiveFileSystem() noexcept
@@ -86,6 +88,29 @@ std::optional<std::filesystem::path> TitleFileSystem::TitleRelative(const std::f
     if (text.starts_with(kLongPathPrefix) && !text.starts_with(L"\\\\?\\UNC\\"))
     {
         text.erase(0, kLongPathPrefix.size());
+    }
+    // The console's fixed drives: the package is G:, temporary files T: (kept in the overlay only).
+    if (text.size() >= 2 && text.at(1) == L':' && (text.size() == 2 || text.at(2) == L'\\' || text.at(2) == L'/'))
+    {
+        const wchar_t drive = AsciiLower(text.front());
+        if (drive == L'g' || drive == L't')
+        {
+            std::filesystem::path relative =
+                drive == L't' ? std::filesystem::path(kTempDirectory) : std::filesystem::path();
+            for (const auto& part :
+                 std::filesystem::path(text.substr(std::min<size_t>(text.size(), 3))).lexically_normal())
+            {
+                if (part == L"..")
+                {
+                    return std::nullopt; // Nothing above the drive's root.
+                }
+                if (!part.empty() && part != L".")
+                {
+                    relative /= part;
+                }
+            }
+            return relative.empty() ? std::filesystem::path(L".") : relative;
+        }
     }
     std::error_code error;
     const auto absolutePath = std::filesystem::absolute(std::filesystem::path(text), error).lexically_normal();
@@ -270,7 +295,8 @@ std::error_code TitleFileSystem::RemoveEmptyDirectory(const std::filesystem::pat
 
 bool TitleFileSystem::IsInternal(const std::filesystem::path& relative)
 {
-    return Key(relative) == kDeletedFile;
+    const auto key = Key(relative);
+    return key == kDeletedFile || key == kTempDirectory;
 }
 
 void TitleFileSystem::SaveDeleted() const

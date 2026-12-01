@@ -1,6 +1,7 @@
 #include "MemoryShims.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -52,7 +53,19 @@ VirtualAlloc2Function* FindVirtualAlloc2() noexcept
                                               uint64_t alignment, uint64_t limit) noexcept
 {
     static VirtualAlloc2Function* const kVirtualAlloc2 = FindVirtualAlloc2();
-    if (address != nullptr || kVirtualAlloc2 == nullptr || (alignment <= kGranularity && limit == 0))
+    // Replacing a placeholder needs its address: without one there's nothing to replace.
+    if (address == nullptr)
+    {
+        allocationType &= ~kMemReplacePlaceholder;
+    }
+    // Placeholders, which titles split and map pages into, only come from VirtualAlloc2.
+    if (kVirtualAlloc2 != nullptr && (allocationType & (kMemReservePlaceholder | kMemReplacePlaceholder)) != 0 &&
+        address != nullptr)
+    {
+        return kVirtualAlloc2(GetCurrentProcess(), address, size, allocationType, protection, nullptr, 0);
+    }
+    if (address != nullptr || kVirtualAlloc2 == nullptr ||
+        (alignment <= kGranularity && limit == 0 && (allocationType & kMemReservePlaceholder) == 0))
     {
         return VirtualAlloc(address, size, allocationType, protection);
     }
@@ -110,7 +123,8 @@ LPVOID WINAPI VirtualAllocShim(LPVOID address, SIZE_T size, DWORD allocationType
                              });
 }
 
-BOOL WINAPI VirtualFreeShim(LPVOID address, SIZE_T size, DWORD freeType) noexcept
+// The trace line's formatting may throw only on a bad format string.
+[[gsl::suppress("f.6")]] BOOL WINAPI VirtualFreeShim(LPVOID address, SIZE_T size, DWORD freeType) noexcept
 {
     // Reservations physical pages are mapped into are released as a whole.
     const int physical = GuardShim<int>("VirtualFree", FALSE, FALSE,
@@ -137,7 +151,10 @@ BOOL WINAPI VirtualFreeShim(LPVOID address, SIZE_T size, DWORD freeType) noexcep
     {
         return result;
     }
-    return VirtualFree(address, size, freeType);
+    const BOOL freed = VirtualFree(address, size, freeType);
+    Core::LogTrace("VirtualFree({}, {:#x}, {:#x}) = {} (error {})", address, size, freeType, freed,
+                   freed != FALSE ? 0 : GetLastError());
+    return freed;
 }
 
 LPVOID WINAPI XMemVirtualAllocShim(LPVOID address, SIZE_T size, DWORD allocationType, ULONG64 attributes,
@@ -151,12 +168,21 @@ LPVOID WINAPI XMemVirtualAllocShim(LPVOID address, SIZE_T size, DWORD allocation
                            allocationType, attributes, protection);
             auto flags = Sanitize("xmem", "XMemVirtualAlloc", allocationType, protection);
             const uint64_t limit = AddressLimit(attributes);
-            // Address space physical pages are mapped into later.
-            if ((attributes & kXMemMappable) != 0 && (flags.AllocationType & kMemCommit) == 0 && address == nullptr)
+            // Address space physical pages are mapped into later: new, or a placeholder of the title's own
+            // that it replaces with such a reservation (a retail title does, for its descriptor memory).
+            if ((attributes & kXMemMappable) != 0 && (flags.AllocationType & kMemCommit) == 0)
             {
-                return PhysicalMemory::Instance().Reserve(
-                    size, flags.Alignment > PhysicalMemory::kPageBytes ? flags.Alignment : PhysicalMemory::kPageBytes,
-                    (protection & 0xFF) == PAGE_READONLY, limit);
+                const uint64_t entryBytes =
+                    flags.Alignment > PhysicalMemory::kPageBytes ? flags.Alignment : PhysicalMemory::kPageBytes;
+                const bool readOnly = (protection & 0xFF) == PAGE_READONLY;
+                if (address == nullptr)
+                {
+                    return PhysicalMemory::Instance().Reserve(size, entryBytes, readOnly, limit);
+                }
+                if ((flags.AllocationType & kMemReplacePlaceholder) != 0)
+                {
+                    return PhysicalMemory::Instance().Adopt(address, size, entryBytes, readOnly);
+                }
             }
             if ((attributes & kXMemGraphics) != 0 || flags.GpuVisible)
             {
@@ -192,7 +218,9 @@ BOOL WINAPI XMemAllocatePhysicalPagesShim(DWORD flags, ULONG_PTR* count, ULONG_P
                                                      std::format("flags {:#x} not used", flags & ~kLargePages));
                                }
                                const std::span page(pages, *count);
+                               const ULONG_PTR asked = *count;
                                *count = PhysicalMemory::Instance().Allocate(page, (flags & kLargePages) != 0);
+                               Core::LogTrace("XMemAllocatePhysicalPages({:#x}, {}) = {}", flags, asked, *count);
                                if (*count == 0)
                                {
                                    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -217,7 +245,10 @@ PVOID WINAPI XMemMapPhysicalPagesShim(PVOID address, ULONG_PTR count, const ULON
                             {
                                 const auto list =
                                     pages == nullptr ? std::span<const ULONG_PTR>() : std::span(pages, count);
-                                return PhysicalMemory::Instance().Map(address, count, list) ? address : nullptr;
+                                const bool mapped = PhysicalMemory::Instance().Map(address, count, list);
+                                Core::LogTrace("XMemMapPhysicalPages({}, {}) = {} (error {})", address, count, mapped,
+                                               mapped ? 0 : GetLastError());
+                                return mapped ? address : nullptr;
                             });
 }
 
@@ -279,7 +310,117 @@ UINT WINAPI XMemResetWriteWatchShim(PVOID base, SIZE_T size) noexcept
 {
     return ResetWriteWatch(base, size);
 }
+// ---- The general allocator -------------------------------------------------------------------
+
+// XALLOC_ATTRIBUTES (the public GDK reference): the alignment as a power of two in bits 24 to 28, and
+// bit 33 for an address below 4 GiB.
+constexpr uint32_t kXAllocAlignmentShift = 24;
+constexpr uint64_t kXAllocAlignmentMask = 0x1F;
+constexpr uint64_t kXAlloc32BitAddress = uint64_t{1} << 33;
+// The default allocator's blocks are at least this aligned, which leaves room for the heap block's
+// address just below each one.
+constexpr uint64_t kXAllocMinimumAlignment = 16;
+
+std::atomic<TitleExportLookup>& ExportLookup() noexcept
+{
+    static std::atomic<TitleExportLookup> lookup{nullptr};
+    return lookup;
+}
+
+using XMemAllocRoutine = PVOID WINAPI(SIZE_T, ULONG64);
+using XMemFreeRoutine = VOID WINAPI(PVOID, ULONG64);
+
+struct AllocationHooks
+{
+    XMemAllocRoutine* Alloc = nullptr;
+    XMemFreeRoutine* Free = nullptr;
+};
+
+// The routines the title exports as __XMemAllocationHooks__ (two routine pointers), once it's mapped.
+AllocationHooks TitleAllocationHooks() noexcept
+{
+    static std::atomic<uint64_t> found{0};
+    uint64_t at = found.load();
+    if (at == 0)
+    {
+        auto* const lookup = ExportLookup().load();
+        at = lookup == nullptr ? 0 : lookup("__XMemAllocationHooks__");
+        if (at == 0)
+        {
+            return {};
+        }
+        found.store(at);
+    }
+    const auto routines = *std::bit_cast<const std::array<uint64_t, 2>*>(at);
+    return {.Alloc = std::bit_cast<XMemAllocRoutine*>(routines.front()),
+            .Free = std::bit_cast<XMemFreeRoutine*>(routines.back())};
+}
+
+PVOID WINAPI XMemAllocDefaultShim(SIZE_T size, ULONG64 attributes) noexcept
+{
+    if ((attributes & kXAlloc32BitAddress) != 0)
+    {
+        return XMemVirtualAllocShim(nullptr, size, MEM_RESERVE | MEM_COMMIT, kXMem32BitAddress, PAGE_READWRITE);
+    }
+    const uint64_t alignment = std::max(uint64_t{1} << ((attributes >> kXAllocAlignmentShift) & kXAllocAlignmentMask),
+                                        kXAllocMinimumAlignment);
+    if (size > SIZE_MAX - alignment)
+    {
+        return nullptr;
+    }
+    void* const block = HeapAlloc(GetProcessHeap(), 0, size + alignment);
+    if (block == nullptr)
+    {
+        return nullptr;
+    }
+    // Aligned past the heap block's start, which is kept just below.
+    const uint64_t user = (std::bit_cast<uint64_t>(block) + alignment) & ~(alignment - 1);
+    *std::bit_cast<void**>(user - sizeof(void*)) = block;
+    return std::bit_cast<PVOID>(user);
+}
+
+VOID WINAPI XMemFreeDefaultShim(PVOID address, ULONG64 attributes) noexcept
+{
+    if (address == nullptr)
+    {
+        return;
+    }
+    if ((attributes & kXAlloc32BitAddress) != 0)
+    {
+        VirtualFree(address, 0, MEM_RELEASE);
+        return;
+    }
+    HeapFree(GetProcessHeap(), 0, *std::bit_cast<void**>(std::bit_cast<uint64_t>(address) - sizeof(void*)));
+}
+
+PVOID WINAPI XMemAllocShim(SIZE_T size, ULONG64 attributes) noexcept
+{
+    const auto hooks = TitleAllocationHooks();
+    return hooks.Alloc != nullptr ? hooks.Alloc(size, attributes) : XMemAllocDefaultShim(size, attributes);
+}
+
+VOID WINAPI XMemFreeShim(PVOID address, ULONG64 attributes) noexcept
+{
+    const auto hooks = TitleAllocationHooks();
+    if (hooks.Free != nullptr)
+    {
+        hooks.Free(address, attributes);
+        return;
+    }
+    XMemFreeDefaultShim(address, attributes);
+}
+
+// A retail console has no tools memory.
+BOOL WINAPI XMemIsToolsMemAvailableShim() noexcept
+{
+    return FALSE;
+}
 } // namespace
+
+void SetTitleExportLookup(TitleExportLookup lookup) noexcept
+{
+    ExportLookup().store(lookup);
+}
 
 void SetGraphicsMemory(GraphicsMemory memory) noexcept
 {
@@ -301,6 +442,10 @@ bool AddXMemExports(ShimModule& xmem)
            xmem.Export("XMemMapPhysicalPages", ToShimProc(&XMemMapPhysicalPagesShim)) &&
            xmem.Export("XMemMapPhysicalPagesScatter", ToShimProc(&XMemMapPhysicalPagesScatter)) &&
            xmem.Export("XMemGetWriteWatch", ToShimProc(&XMemGetWriteWatchShim)) &&
-           xmem.Export("XMemResetWriteWatch", ToShimProc(&XMemResetWriteWatchShim));
+           xmem.Export("XMemResetWriteWatch", ToShimProc(&XMemResetWriteWatchShim)) &&
+           xmem.Export("XMemAlloc", ToShimProc(&XMemAllocShim)) && xmem.Export("XMemFree", ToShimProc(&XMemFreeShim)) &&
+           xmem.Export("XMemAllocDefault", ToShimProc(&XMemAllocDefaultShim)) &&
+           xmem.Export("XMemFreeDefault", ToShimProc(&XMemFreeDefaultShim)) &&
+           xmem.Export("XMemIsToolsMemAvailable", ToShimProc(&XMemIsToolsMemAvailableShim));
 }
 } // namespace OpenEra::Kernel

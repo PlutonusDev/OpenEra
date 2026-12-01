@@ -209,6 +209,224 @@ Interface* InnerAs(const StandIn* self) noexcept
     return self == nullptr ? nullptr : static_cast<Interface*>(self->Inner.Get());
 }
 
+// IDXGIDevice for the console device, which a retail title asks it for (and then for its adapter) while
+// setting the device up. A desktop D3D12 device doesn't answer it, so this one stands in: its adapter is
+// the desktop device's, so everything the title does from there on is the desktop's DXGI.
+class DxgiDeviceStandIn final : public IDXGIDevice
+{
+public:
+    explicit DxgiDeviceStandIn(ComPtr<IDXGIAdapter> adapter) noexcept
+        : m_adapter(std::move(adapter))
+    {
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) noexcept override
+    {
+        if (object == nullptr)
+        {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIDevice))
+        {
+            AddRef();
+            *object = static_cast<IDXGIDevice*>(this);
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++m_references; }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = --m_references;
+        if (remaining == 0)
+        {
+            std::unique_ptr<DxgiDeviceStandIn>{this}.reset();
+        }
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID /*name*/, UINT /*size*/, const void* /*data*/) noexcept override
+    {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID /*name*/, const IUnknown* /*data*/) noexcept override
+    {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID /*name*/, UINT* /*size*/, void* /*data*/) noexcept override
+    {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** parent) override
+    {
+        return m_adapter->QueryInterface(riid, parent);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetAdapter(IDXGIAdapter** adapter) noexcept override
+    {
+        return adapter == nullptr ? E_POINTER : m_adapter.CopyTo(adapter);
+    }
+
+    HRESULT STDMETHODCALLTYPE CreateSurface(const DXGI_SURFACE_DESC* /*desc*/, UINT /*count*/, DXGI_USAGE /*usage*/,
+                                            const DXGI_SHARED_RESOURCE* /*shared*/,
+                                            IDXGISurface** /*surface*/) noexcept override
+    {
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryResourceResidency(IUnknown* const* /*resources*/, DXGI_RESIDENCY* /*status*/,
+                                                     UINT /*count*/) noexcept override
+    {
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetGPUThreadPriority(INT priority) noexcept override
+    {
+        m_priority = priority;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetGPUThreadPriority(INT* priority) noexcept override
+    {
+        if (priority == nullptr)
+        {
+            return E_POINTER;
+        }
+        *priority = m_priority;
+        return S_OK;
+    }
+
+private:
+    ComPtr<IDXGIAdapter> m_adapter;
+    std::atomic<ULONG> m_references{1};
+    INT m_priority = 0;
+};
+
+// The device's desktop adapter, as the console's: its outputs are the displays. On a laptop the GPU
+// that renders often drives no display (they're on the integrated GPU), where a console title's device
+// set-up fails, so the displays come from the adapters that have them. Everything else is the adapter's.
+class DisplayAdapter final : public IDXGIAdapter
+{
+public:
+    DisplayAdapter(ComPtr<IDXGIAdapter> inner, std::vector<ComPtr<IDXGIOutput>> outputs) noexcept
+        : m_inner(std::move(inner))
+        , m_outputs(std::move(outputs))
+    {
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override
+    {
+        if (object == nullptr)
+        {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIAdapter))
+        {
+            AddRef();
+            *object = static_cast<IDXGIAdapter*>(this);
+            return S_OK;
+        }
+        return m_inner->QueryInterface(riid, object); // Later adapter interfaces are the desktop adapter's.
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++m_references; }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = --m_references;
+        if (remaining == 0)
+        {
+            std::unique_ptr<DisplayAdapter>{this}.reset();
+        }
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override
+    {
+        return m_inner->SetPrivateData(name, size, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* data) override
+    {
+        return m_inner->SetPrivateDataInterface(name, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override
+    {
+        return m_inner->GetPrivateData(name, size, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** parent) override
+    {
+        return m_inner->GetParent(riid, parent);
+    }
+
+    HRESULT STDMETHODCALLTYPE EnumOutputs(UINT index, IDXGIOutput** output) override
+    {
+        if (output == nullptr)
+        {
+            return E_POINTER;
+        }
+        if (index >= m_outputs.size())
+        {
+            *output = nullptr;
+            return DXGI_ERROR_NOT_FOUND;
+        }
+        return m_outputs.at(index).CopyTo(output);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_ADAPTER_DESC* desc) override { return m_inner->GetDesc(desc); }
+
+    HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID name, LARGE_INTEGER* version) override
+    {
+        return m_inner->CheckInterfaceSupport(name, version);
+    }
+
+private:
+    ComPtr<IDXGIAdapter> m_inner;
+    std::vector<ComPtr<IDXGIOutput>> m_outputs;
+    std::atomic<ULONG> m_references{1};
+};
+
+// Every output of `adapter`.
+std::vector<ComPtr<IDXGIOutput>> OutputsOf(IDXGIAdapter& adapter)
+{
+    std::vector<ComPtr<IDXGIOutput>> outputs;
+    ComPtr<IDXGIOutput> output;
+    for (UINT index = 0; adapter.EnumOutputs(index, &output) != DXGI_ERROR_NOT_FOUND; ++index)
+    {
+        outputs.push_back(output);
+    }
+    return outputs;
+}
+
+// The desktop adapter a device is on, with the displays as its outputs.
+ComPtr<IDXGIAdapter> AdapterOf(ID3D12Device& device)
+{
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapterByLuid(device.GetAdapterLuid(), IID_PPV_ARGS(&adapter))))
+    {
+        return nullptr;
+    }
+    auto outputs = OutputsOf(*adapter.Get());
+    ComPtr<IDXGIAdapter> other;
+    for (UINT index = 0; outputs.empty() && factory->EnumAdapters(index, &other) != DXGI_ERROR_NOT_FOUND; ++index)
+    {
+        outputs = OutputsOf(*other.Get());
+    }
+    ComPtr<IDXGIAdapter> display;
+    display.Attach(std::make_unique<DisplayAdapter>(std::move(adapter), std::move(outputs)).release());
+    return display;
+}
+
 HRESULT QueryInterface(StandIn* self, uint64_t riid, uint64_t object)
 {
     auto* const out = std::bit_cast<void**>(object);
@@ -216,6 +434,20 @@ HRESULT QueryInterface(StandIn* self, uint64_t riid, uint64_t object)
     if (out == nullptr || id == nullptr)
     {
         return E_POINTER;
+    }
+    if (*id == __uuidof(IDXGIDevice) && self->Type == Kind::Device)
+    {
+        auto* const device = InnerAs<ID3D12Device>(self);
+        auto adapter = device == nullptr ? nullptr : AdapterOf(*device);
+        Record(std::format("{}::QueryInterface {}", NameOf(self->Type), FormatGuid(*id)),
+               adapter ? "IDXGIDevice over the desktop adapter" : "IDXGIDevice without a desktop adapter");
+        if (!adapter)
+        {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        *out = static_cast<IDXGIDevice*>(std::make_unique<DxgiDeviceStandIn>(std::move(adapter)).release());
+        return S_OK;
     }
     Record(std::format("{}::QueryInterface {}", NameOf(self->Type), FormatGuid(*id)), "recording stand-in");
     self->References.fetch_add(1);
@@ -302,28 +534,30 @@ using Vtable = std::array<SlotFunction, kRecordedSlots>;
 template <typename Desktop, typename Create>
 HRESULT CreateChild(Kind kind, REFIID riid, void** out, std::string_view method, Create create) noexcept
 {
-    return ToHresult(Kernel::GuardHResult(method,
-                                          [&]() -> Kernel::HResult
-                                          {
-                                              if (out == nullptr)
-                                              {
-                                                  return FromHresult(E_POINTER);
-                                              }
-                                              *out = nullptr;
-                                              if (riid != __uuidof(Desktop))
-                                              {
-                                                  Record(std::format("{} {}", method, FormatGuid(riid)),
-                                                         "asked for a console-only interface ID");
-                                              }
-                                              ComPtr<Desktop> desktop;
-                                              const HRESULT result = create(desktop);
-                                              if (FAILED(result))
-                                              {
-                                                  return FromHresult(result);
-                                              }
-                                              *out = Wrap(kind, std::move(desktop));
-                                              return Kernel::kHResultOk;
-                                          }));
+    return ToHresult(Kernel::GuardHResult(
+        method,
+        [&]() -> Kernel::HResult
+        {
+            if (out == nullptr)
+            {
+                return FromHresult(E_POINTER);
+            }
+            *out = nullptr;
+            if (riid != __uuidof(Desktop))
+            {
+                Record(std::format("{} {}", method, FormatGuid(riid)), "asked for a console-only interface ID");
+            }
+            ComPtr<Desktop> desktop;
+            const HRESULT result = create(desktop);
+            if (FAILED(result))
+            {
+                Record(std::format("{} {:#x}", method, std::bit_cast<uint32_t>(result)),
+                       "the desktop device refused it");
+                return FromHresult(result);
+            }
+            *out = Wrap(kind, std::move(desktop));
+            return Kernel::kHResultOk;
+        }));
 }
 
 // ---- Confirmed slots ---------------------------------------------------------
@@ -343,6 +577,59 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandQueue(const StandIn* self, const D3
     return CreateChild<ID3D12CommandQueue>(Kind::Queue, riid, queue, "device::CreateCommandQueue",
                                            [&](ComPtr<ID3D12CommandQueue>& created) noexcept
                                            { return device->CreateCommandQueue(desc, IID_PPV_ARGS(&created)); });
+}
+
+// device slot 48: the console's queue creation, (description, riid, out). Its description is the queue's
+// type and flags, then the engine or pipe and the queue on it in place of the priority and node mask.
+// Observed creating four queues during a retail title's device set-up. The desktop driver picks its own
+// engines, so the queue is made from the type and flags.
+struct QueueDescX
+{
+    uint32_t Type;
+    uint32_t Flags;
+    uint32_t EngineOrPipe;
+    uint32_t Queue;
+};
+static_assert(sizeof(QueueDescX) == 16);
+
+HRESULT STDMETHODCALLTYPE DeviceCreateCommandQueueX(const StandIn* self, const QueueDescX* desc, REFIID riid,
+                                                    void** queue) noexcept
+{
+    if (desc == nullptr)
+    {
+        return E_INVALIDARG;
+    }
+    const D3D12_COMMAND_QUEUE_DESC desktop{.Type = static_cast<D3D12_COMMAND_LIST_TYPE>(desc->Type),
+                                           .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+                                           .Flags = static_cast<D3D12_COMMAND_QUEUE_FLAGS>(desc->Flags),
+                                           .NodeMask = 0};
+    return DeviceCreateCommandQueue(self, &desktop, riid, queue);
+}
+
+// device slot 26: GetCustomHeapProperties, which returns its 20-byte structure through a hidden pointer.
+// Observed with that pointer first and the device second, then the node mask (1) and the heap type (1,
+// default), during a retail title's device set-up. Answered with the desktop device's properties, since
+// its heaps are made on that device.
+[[gsl::suppress("f.6")]] D3D12_HEAP_PROPERTIES* STDMETHODCALLTYPE DeviceGetCustomHeapProperties(
+    D3D12_HEAP_PROPERTIES* result, const StandIn* self, UINT nodeMask, D3D12_HEAP_TYPE type) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (result == nullptr)
+    {
+        return result;
+    }
+    if (device == nullptr)
+    {
+        Record("device::GetCustomHeapProperties", "no desktop device");
+        *result = D3D12_HEAP_PROPERTIES{.Type = D3D12_HEAP_TYPE_CUSTOM,
+                                        .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                        .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                        .CreationNodeMask = 0,
+                                        .VisibleNodeMask = 0};
+        return result;
+    }
+    *result = device->GetCustomHeapProperties(nodeMask, type);
+    return result;
 }
 
 // device slot 9: CreateCommandAllocator. The known next call (after the queue) landed here.
@@ -396,39 +683,59 @@ D3D12_GPU_VIRTUAL_ADDRESS DesktopAddress(D3D12_GPU_VIRTUAL_ADDRESS address) noex
 }
 
 // device slot 73: the console's CreateCommandList. Observed at the known call (after the
-// allocators) as (structure, allocator stand-in, null initial state, the desktop
-// ID3D12GraphicsCommandList IID, out pointer). The structure's first 8 bytes were the desktop list
-// type for direct (0), bundle (1), compute (2) and copy (3) lists, with the other 8 bytes zero; all
-// were on node 0 (#112). Those cases are forwarded; any other structure is recorded with its bytes
-// until its layout has been observed too (the node mask hasn't been seen yet).
-HRESULT STDMETHODCALLTYPE DeviceCreateCommandListConsole(const StandIn* self, const std::array<uint64_t, 2>* parameters,
-                                                         void* allocator, void* initialState, REFIID riid,
-                                                         void** list) noexcept
+// allocators) as (description, allocator stand-in, null initial state, the desktop
+// ID3D12GraphicsCommandList IID, out pointer). The description is four 32-bit fields: the desktop list
+// type, flags, the node mask and a barrier batch size. A test build passed only the type (direct,
+// bundle, compute and copy, #112); a retail title passes direct lists with flags 2 and node mask 1.
+// The type and node mask are forwarded; flags and the batch size have no desktop equivalent and are
+// recorded when set.
+struct ListDescX
+{
+    uint32_t Type;
+    uint32_t Flags;
+    uint32_t NodeMask;
+    uint32_t BarrierBatchSize;
+};
+static_assert(sizeof(ListDescX) == 16);
+
+HRESULT STDMETHODCALLTYPE DeviceCreateCommandListConsole(const StandIn* self, const ListDescX* desc, void* allocator,
+                                                         void* initialState, REFIID riid, void** list) noexcept
 {
     auto* const device = InnerAs<ID3D12Device>(self);
-    if (device == nullptr || parameters == nullptr)
+    if (device == nullptr || desc == nullptr)
     {
-        Record("device::slot073", "no desktop device, or no parameters");
+        Record("device::slot073", "no desktop device, or no description");
         return E_NOTIMPL;
     }
-    const uint64_t type = parameters->at(0);
-    if (type > D3D12_COMMAND_LIST_TYPE_COPY || parameters->at(1) != 0)
+    const uint32_t type = desc->Type;
+    if (type > D3D12_COMMAND_LIST_TYPE_COPY)
     {
         try
         {
-            Record(std::format("device::slot073 parameters {:016x}{:016x}", parameters->at(0), parameters->at(1)),
-                   "command list parameters not observed yet");
+            Record(std::format("device::slot073 type {}", type), "command list type not observed yet");
         }
         catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
         {
         }
         return E_NOTIMPL;
     }
+    if (desc->Flags != 0 || desc->BarrierBatchSize != 0)
+    {
+        try
+        {
+            Record(std::format("device::slot073 flags {:#x} barrier batch {}", desc->Flags, desc->BarrierBatchSize),
+                   "no desktop equivalent; ignored");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+    }
+    const uint32_t nodeMask = desc->NodeMask;
     return CreateChild<ID3D12GraphicsCommandList>(
         Kind::List, riid, list, "device::CreateCommandList",
         [&](ComPtr<ID3D12GraphicsCommandList>& created) noexcept
         {
-            return device->CreateCommandList(0, static_cast<D3D12_COMMAND_LIST_TYPE>(type),
+            return device->CreateCommandList(nodeMask, static_cast<D3D12_COMMAND_LIST_TYPE>(type),
                                              Unwrap<ID3D12CommandAllocator>(allocator),
                                              Unwrap<ID3D12PipelineState>(initialState), IID_PPV_ARGS(&created));
         });
@@ -471,9 +778,48 @@ HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self, const 
         Record("device::slot014", "no desktop device");
         return E_NOTIMPL;
     }
-    return CreateChild<ID3D12DescriptorHeap>(Kind::Heap, riid, heap, "device::CreateDescriptorHeap",
-                                             [&](ComPtr<ID3D12DescriptorHeap>& created) noexcept
-                                             { return device->CreateDescriptorHeap(desc, IID_PPV_ARGS(&created)); });
+    return CreateChild<ID3D12DescriptorHeap>(
+        Kind::Heap, riid, heap, "device::CreateDescriptorHeap",
+        [&](ComPtr<ID3D12DescriptorHeap>& created) noexcept
+        {
+            HRESULT result = device->CreateDescriptorHeap(desc, IID_PPV_ARGS(&created));
+            // A retail title asks for a shader-visible view heap of 1,245,184 descriptors, more than the
+            // desktop's 1,000,000. It gets the most the desktop allows; indices past that would be lost.
+            constexpr UINT kDesktopViewHeapLimit = 1'000'000;
+            if (FAILED(result) && desc != nullptr && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 &&
+                desc->NumDescriptors > kDesktopViewHeapLimit)
+            {
+                D3D12_DESCRIPTOR_HEAP_DESC capped = *desc;
+                capped.NumDescriptors = kDesktopViewHeapLimit;
+                result = device->CreateDescriptorHeap(&capped, IID_PPV_ARGS(&created));
+                if (SUCCEEDED(result))
+                {
+                    try
+                    {
+                        Record(std::format("device::CreateDescriptorHeap {} descriptors", desc->NumDescriptors),
+                               "shader-visible view heap capped at the desktop's 1,000,000");
+                    }
+                    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+                    {
+                    }
+                }
+            }
+            if (FAILED(result) && desc != nullptr)
+            {
+                try
+                {
+                    Record(std::format("device::CreateDescriptorHeap type {} count {} flags {:#x} node mask {}",
+                                       static_cast<int>(desc->Type), desc->NumDescriptors,
+                                       static_cast<int>(desc->Flags), desc->NodeMask),
+                           "refused description");
+                }
+                catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+                {
+                }
+            }
+            return result;
+        });
 }
 
 // device slot 15: GetDescriptorHandleIncrementSize. Observed at the known call with argument 2
@@ -603,6 +949,83 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResourceX(const StandIn* self, D3D12
     return created;
 }
 
+// device slot 133: a resource at an address the title mapped itself, (address, D3D12_RESOURCE_DESC1,
+// initial barrier layout, clear value, riid, out). Observed placing a retail title's resources in physical
+// pages it mapped into placeholders of its own. In unified memory it's placed there, as at slot 44;
+// elsewhere the memory isn't GPU-visible, so a GPU-only resource stands in for it.
+HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address,
+                                                        const D3D12_RESOURCE_DESC1* desc1, UINT /*layout*/,
+                                                        const D3D12_CLEAR_VALUE* clear, REFIID riid,
+                                                        void** resource) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr || desc1 == nullptr)
+    {
+        Record("device::slot133", "no desktop device, or no description");
+        return E_NOTIMPL;
+    }
+    // D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC with the sampler feedback region after it. The desktop's
+    // flags are the low byte; console-only ones above it (0x20000 observed) are dropped.
+    constexpr auto kDesktopFlags = static_cast<D3D12_RESOURCE_FLAGS>(0xFF);
+    if ((desc1->Flags & ~kDesktopFlags) != 0)
+    {
+        try
+        {
+            Record(std::format("device::CreateResourceAtAddress flags {:#x}",
+                               static_cast<int>(desc1->Flags & ~kDesktopFlags)),
+                   "console-only resource flags; dropped");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+    }
+    const D3D12_RESOURCE_DESC desc{.Dimension = desc1->Dimension,
+                                   .Alignment = desc1->Alignment,
+                                   .Width = desc1->Width,
+                                   .Height = desc1->Height,
+                                   .DepthOrArraySize = desc1->DepthOrArraySize,
+                                   .MipLevels = desc1->MipLevels,
+                                   .Format = desc1->Format,
+                                   .SampleDesc = desc1->SampleDesc,
+                                   .Layout = desc1->Layout,
+                                   .Flags = desc1->Flags & kDesktopFlags};
+    if (UnifiedMemory::Instance().Translate(address))
+    {
+        return DeviceCreatePlacedResourceX(self, address, &desc, D3D12_RESOURCE_STATE_COMMON, clear, riid, resource);
+    }
+    try
+    {
+        Record(std::format("device::CreateResourceAtAddress dimension {} format {} layout {} flags {:#x} "
+                           "alignment {:#x} size {}x{}x{} mips {}",
+                           static_cast<int>(desc.Dimension), static_cast<int>(desc.Format),
+                           static_cast<int>(desc.Layout), static_cast<int>(desc.Flags), desc.Alignment, desc.Width,
+                           desc.Height, desc.DepthOrArraySize, desc.MipLevels),
+               "in memory the title mapped itself, which isn't GPU-visible; a GPU-only resource stands in");
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    const bool cleared =
+        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT,
+                                     .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                     .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                     .CreationNodeMask = 0,
+                                     .VisibleNodeMask = 0};
+    const HRESULT created = CreateChild<ID3D12Resource>(
+        Kind::Resource, riid, resource, "device::CreateResourceAtAddress",
+        [&](ComPtr<ID3D12Resource>& standIn) noexcept
+        {
+            return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                   cleared ? clear : nullptr, IID_PPV_ARGS(&standIn));
+        });
+    if (SUCCEEDED(created) && resource != nullptr && *resource != nullptr)
+    {
+        static_cast<StandIn*>(*resource)->TitleAddress.store(address);
+    }
+    return created;
+}
+
 // heap slot 9: GetCPUDescriptorHandleForHeapStart. Observed returning the handle in the return
 // register: a provisional 0x12340000 came back as the handles the title passed to the next
 // view-creation calls (0x12340000, then 0x12340020). The desktop C++ method returns it through
@@ -649,16 +1072,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT no
     }
     return CreateChild<ID3D12RootSignature>(
         Kind::RootSignature, riid, signature, "device::CreateRootSignature",
-        [&](ComPtr<ID3D12RootSignature>& created)
-        {
-            const HRESULT result = device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created));
-            if (FAILED(result))
-            {
-                Record(std::format("device::CreateRootSignature {:#x}", std::bit_cast<uint32_t>(result)),
-                       "refused by the desktop device");
-            }
-            return result;
-        });
+        [&](ComPtr<ID3D12RootSignature>& created) noexcept
+        { return device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created)); });
 }
 
 // device slot 10: CreateGraphicsPipelineState. Observed as (&description, riid, out), the
@@ -1889,6 +2304,8 @@ Vtable MakeVtable(Kind kind) noexcept
     if (kind == Kind::Device)
     {
         table.at(8) = AsSlot(&DeviceCreateCommandQueue);
+        table.at(48) = AsSlot(&DeviceCreateCommandQueueX);
+        table.at(26) = AsSlot(&DeviceGetCustomHeapProperties);
         table.at(9) = AsSlot(&DeviceCreateCommandAllocator);
         table.at(10) = AsSlot(&DeviceCreateGraphicsPipelineState);
         table.at(14) = AsSlot(&DeviceCreateDescriptorHeap);
@@ -1907,6 +2324,7 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(36) = AsSlot(&DeviceCreateFence);
         table.at(39) = AsSlot(&DeviceCreateQueryHeap);
         table.at(44) = AsSlot(&DeviceCreatePlacedResourceX);
+        table.at(133) = AsSlot(&DeviceCreateResourceAtAddress);
         table.at(62) = AsSlot(&DeviceCreateComputePipelineStateConsole);
         table.at(7) = AsSlot(&DeviceGetNodeCount);
         table.at(21) = AsSlot(&DeviceCreateDepthStencilView);
