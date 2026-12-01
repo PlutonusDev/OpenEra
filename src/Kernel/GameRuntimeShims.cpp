@@ -10,8 +10,10 @@
 #include <utility>
 
 #include "Kernel/Async.h"
+#include "Kernel/GameInputShims.h"
 #include "Kernel/RuntimeInterfaces.h"
 #include "Kernel/ShimModule.h"
+#include "Kernel/StorageShims.h"
 #include "Kernel/TaskQueue.h"
 
 namespace OpenEra::Kernel
@@ -258,6 +260,7 @@ bool RegisterGameRuntimeShims(ShimRegistry& shims, StubRegistry* stubs)
         runtime.Export("XAsyncGetResult", ToShimProc(&Gdk::AsyncGetResult)) &&
         runtime.Export("XAsyncCancel", ToShimProc(&Gdk::AsyncCancel)) &&
         runtime.Export("XAsyncRun", ToShimProc(&Gdk::AsyncRun)) && ExportRuntimeInterfaces(runtime);
-    return exported && shims.Register(std::move(runtime));
+    return exported && shims.Register(std::move(runtime)) && RegisterGameInputShims(shims) &&
+           RegisterStorageShims(shims, stubs);
 }
 } // namespace OpenEra::Kernel
