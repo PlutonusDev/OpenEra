@@ -37,8 +37,8 @@
           "functions": {
             "XGComputeOptimalSwizzleMode": "missing",
             "XGCreateTexture2DComputer": "missing",
-            "XGCreateTextureComputer": "missing",
-            "XGSuggestSwizzleMode": "missing"
+            "XGCreateTextureComputer": "implemented",
+            "XGSuggestSwizzleMode": "implemented"
           },
           "sources": {
             "XGComputeOptimalSwizzleMode": ["#147", "#156", "#162"],

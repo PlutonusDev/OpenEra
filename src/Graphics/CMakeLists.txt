@@ -11,6 +11,10 @@ add_library(OpenEraGraphics STATIC
     ShaderCache.cpp
     ShaderTranslator.h
     ShaderTranslator.cpp
+    TextureComputer.h
+    TextureComputer.cpp
+    TextureLayout.h
+    TextureLayout.cpp
     GpuAddressMap.h
     GpuAddressMap.cpp
     UnifiedMemory.h

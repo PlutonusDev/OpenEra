@@ -1,4 +1,6 @@
 add_library(OpenEraKernel STATIC
+    CpuEmulation.h
+    CpuEmulation.cpp
     ShimGuard.h
     ShimGuard.cpp
     ShimModule.h

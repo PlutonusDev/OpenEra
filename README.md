@@ -137,7 +137,7 @@ The log names each start-up step as it begins: TLS callbacks, `DllMain` calls an
 
 #### Shaders
 
-Series X|S titles ship their shaders as native console GPU code, which no desktop driver takes. OpenEra never hands that code to the driver, on any GPU. It uses DXIL translated from it and kept per title in `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders`, keyed by each shader's SHA-256. Until a shader is translated, the work that uses it is skipped. Translating console GPU code is [#56](https://github.com/PlutonusDev/OpenEra/issues/56), so for now every shader is still skipped.
+Series X|S titles ship their shaders as native console GPU code, which no desktop driver takes. OpenEra never hands that code to the driver, on any GPU. It uses DXIL translated from it and kept per title in `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders`, keyed by each shader's SHA-256. Until a shader is translated, the work that uses it is skipped. Translating console GPU code is [#55](https://github.com/PlutonusDev/OpenEra/issues/55), so for now every shader is still skipped.
 
 - **`--shaders runtime`** (the default): uses what's translated, and translates the rest as the title creates its pipelines, keeping the results for next time.
 - **`--shaders cache`:** uses only what's already translated, so nothing is translated while the title runs.
