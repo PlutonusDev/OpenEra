@@ -57,7 +57,7 @@ Results are collected through the [compatibility report](https://github.com/Plut
 
 | Title | Platform | Version | Furthest point | Report |
 | :--- | :--- | :--- | :--- | :--- |
-| Grand Theft Auto VI | Xbox Series X\|S | 1.0.2.1 | Gets through most of its device set-up; stops at console descriptor memory (#180) | #166 |
+| Grand Theft Auto VI | Xbox Series X\|S | 1.0.2.1 | Gets through its device and descriptor heap set-up; stops at console-only device slots in its resource set-up (#182) | #166 |
 
 ## API matrix
 

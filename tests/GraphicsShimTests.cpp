@@ -2,6 +2,7 @@
 // the software adapter), comparing the shims with SelectAdapter's choice.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <memory>
@@ -18,6 +19,7 @@
 #include "Graphics/AdapterSelection.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/GraphicsShims.h"
+#include "Kernel/MemoryShims.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
 
@@ -659,6 +661,118 @@ TEST_CASE("Console device set-up: queues, custom heap properties and IDXGIDevice
     CHECK(dxgi->Release() == 0);
     adapter.Reset();
 
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}
+
+namespace
+{
+// A title's allocation routines that place descriptor heaps (object type 4) in a block of its own.
+struct TitleDescriptors
+{
+    alignas(256) std::array<std::byte, 0x1000> Block{};
+    std::atomic<uint64_t> Asked{0};
+    std::atomic<int> Frees{0};
+};
+
+TitleDescriptors& Descriptors() noexcept
+{
+    static TitleDescriptors descriptors;
+    return descriptors;
+}
+
+PVOID WINAPI DescriptorAlloc(SIZE_T size, ULONG64 attributes)
+{
+    // Object type 4 (descriptor heap), allocator 128.
+    if ((attributes & 0x3FFF) != 4 || ((attributes >> 16) & 0xFF) != 128 || size > Descriptors().Block.size())
+    {
+        return nullptr;
+    }
+    Descriptors().Asked = size;
+    return Descriptors().Block.data();
+}
+
+VOID WINAPI DescriptorFree(PVOID address, ULONG64 /*attributes*/)
+{
+    if (address == Descriptors().Block.data())
+    {
+        ++Descriptors().Frees;
+    }
+}
+
+const std::array<uint64_t, 2> kDescriptorHooks = {std::bit_cast<uint64_t>(&DescriptorAlloc),
+                                                  std::bit_cast<uint64_t>(&DescriptorFree)};
+
+uint64_t DescriptorHooksLookup(const char* symbol) noexcept
+{
+    return std::string_view(symbol) == "__XMemAllocationHooks__" ? std::bit_cast<uint64_t>(kDescriptorHooks.data()) : 0;
+}
+} // namespace
+
+TEST_CASE("Console descriptor heaps start in the title's memory", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    using CreateHeap = HRESULT STDMETHODCALLTYPE(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                                          .NumDescriptors = 2,
+                                          .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                                          .NodeMask = 0};
+    OpenEra::Kernel::SetTitleExportLookup(&DescriptorHooksLookup);
+    void* heap = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    if (FromShimProc<CreateHeap>(slot(device, 14))(device, &desc, __uuidof(ID3D12DescriptorHeap), &heap) == E_NOTIMPL)
+    {
+        OpenEra::Kernel::SetTitleExportLookup(nullptr);
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    REQUIRE(heap != nullptr);
+
+    // The heap starts where the title put it, sized at the increment the title is told.
+    const auto increment = FromShimProc<UINT STDMETHODCALLTYPE(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(slot(device, 15))(
+        device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const auto start = FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(slot(heap, 9))(heap);
+    CHECK(start == std::bit_cast<uint64_t>(Descriptors().Block.data()));
+    CHECK(Descriptors().Asked == uint64_t{2} * increment);
+
+    // Views made at its handles go to the desktop heap, leaving the title's memory alone.
+    const D3D12_RENDER_TARGET_VIEW_DESC view{
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D, .Texture2D = {}};
+    using CreateView =
+        void STDMETHODCALLTYPE(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    FromShimProc<CreateView>(slot(device, 20))(device, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{start + increment});
+    CHECK(std::ranges::all_of(Descriptors().Block, [](std::byte value) { return value == std::byte{0}; }));
+
+    // Releasing the heap hands the memory back.
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(heap, 2))(heap) == 0);
+    CHECK(Descriptors().Frees == 1);
+    OpenEra::Kernel::SetTitleExportLookup(nullptr);
+
+    // device 25: a console tiling layout (0x105) and console-only flags still get a size.
+    const D3D12_RESOURCE_DESC volume{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                                     .Alignment = 0,
+                                     .Width = 64,
+                                     .Height = 64,
+                                     .DepthOrArraySize = 64,
+                                     .MipLevels = 1,
+                                     .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                                     .SampleDesc = {.Count = 1, .Quality = 0},
+                                     .Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105),
+                                     .Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x300000)};
+    D3D12_RESOURCE_ALLOCATION_INFO info{};
+    using AllocationInfo = D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE(D3D12_RESOURCE_ALLOCATION_INFO*, void*,
+                                                                             UINT, UINT, const D3D12_RESOURCE_DESC*);
+    CHECK(FromShimProc<AllocationInfo>(slot(device, 25))(&info, device, 0, 1, &volume) == &info);
+    CHECK(info.SizeInBytes != UINT64_MAX);
+    CHECK(info.SizeInBytes >= uint64_t{64} * 64 * 64 * 4);
     CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }

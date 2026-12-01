@@ -336,10 +336,17 @@ struct AllocationHooks
     XMemFreeRoutine* Free = nullptr;
 };
 
+// Where the title's __XMemAllocationHooks__ export is, once found.
+std::atomic<uint64_t>& FoundHooks() noexcept
+{
+    static std::atomic<uint64_t> found{0};
+    return found;
+}
+
 // The routines the title exports as __XMemAllocationHooks__ (two routine pointers), once it's mapped.
 AllocationHooks TitleAllocationHooks() noexcept
 {
-    static std::atomic<uint64_t> found{0};
+    auto& found = FoundHooks();
     uint64_t at = found.load();
     if (at == 0)
     {
@@ -420,6 +427,21 @@ BOOL WINAPI XMemIsToolsMemAvailableShim() noexcept
 void SetTitleExportLookup(TitleExportLookup lookup) noexcept
 {
     ExportLookup().store(lookup);
+    FoundHooks().store(0);
+}
+
+void* AllocateThroughTitle(uint64_t size, uint64_t attributes) noexcept
+{
+    const auto hooks = TitleAllocationHooks();
+    return hooks.Alloc != nullptr ? hooks.Alloc(size, attributes) : nullptr;
+}
+
+void FreeThroughTitle(void* address, uint64_t attributes) noexcept
+{
+    if (const auto hooks = TitleAllocationHooks(); hooks.Free != nullptr && address != nullptr)
+    {
+        hooks.Free(address, attributes);
+    }
 }
 
 void SetGraphicsMemory(GraphicsMemory memory) noexcept

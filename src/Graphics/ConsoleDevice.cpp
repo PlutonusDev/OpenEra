@@ -8,6 +8,7 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -24,6 +25,7 @@
 #include "Core/Logger.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/UnifiedMemory.h"
+#include "Kernel/MemoryShims.h"
 #include "Kernel/Recording.h"
 #include "Kernel/ShimGuard.h"
 #include "Kernel/ShimModule.h"
@@ -116,6 +118,71 @@ struct ListCommands
     ComPtr<ID3D12QueryHeap> Stamps;
 };
 
+// Console descriptor heaps live in the title's memory: the runtime asks the title's allocation routines
+// for them (XALLOC object type 4 in bits 0-13, allocator 128 in bits 16-23: a retail title's routines
+// look up the callbacks it registered for that allocator), and a title can hand back an address it
+// picked and then check the heap starts there. The title sees that address as the heap's CPU start;
+// descriptor handles in it are the same offsets into the desktop heap.
+constexpr uint64_t kDescriptorHeapAllocation = 4 | (uint64_t{128} << 16);
+
+struct DescriptorRange
+{
+    uint64_t Title = 0;
+    uint64_t TitleBytes = 0;
+    uint64_t Desktop = 0;
+    // The desktop heap may be smaller (a capped view heap); handles past it have no desktop place.
+    uint64_t DesktopBytes = 0;
+};
+
+class DescriptorRanges
+{
+public:
+    static DescriptorRanges& Instance() noexcept
+    {
+        static DescriptorRanges ranges;
+        return ranges;
+    }
+
+    bool Add(DescriptorRange range) noexcept
+    {
+        const std::scoped_lock lock(m_lock);
+        try
+        {
+            m_ranges.push_back(range);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    void Remove(uint64_t title) noexcept
+    {
+        const std::scoped_lock lock(m_lock);
+        std::erase_if(m_ranges, [&](const DescriptorRange& range) noexcept { return range.Title == title; });
+    }
+
+    // The desktop handle for a title one: unchanged outside title ranges, 0 past the desktop heap.
+    uint64_t ToDesktop(uint64_t handle) noexcept
+    {
+        const std::scoped_lock lock(m_lock);
+        for (const DescriptorRange& range : m_ranges)
+        {
+            if (handle >= range.Title && handle - range.Title < range.TitleBytes)
+            {
+                const uint64_t offset = handle - range.Title;
+                return offset < range.DesktopBytes ? range.Desktop + offset : 0;
+            }
+        }
+        return handle;
+    }
+
+private:
+    std::mutex m_lock;
+    std::vector<DescriptorRange> m_ranges;
+};
+
 struct StandIn
 {
     const SlotFunction* Vtable = nullptr;
@@ -130,7 +197,7 @@ struct StandIn
     // Queues: OpenEra's own presentation to the title's window.
     std::shared_ptr<Presentation> Present;
     // Resources: the GPU address the title sees, and for a buffer that's a view into a larger desktop
-    // buffer, where it starts in it.
+    // buffer, where it starts in it. Descriptor heaps: the CPU start the title sees, in its own memory.
     std::atomic<uint64_t> TitleAddress{0};
     uint64_t Offset = 0;
     // TitleAddress is an exposed range (UnifiedMemory::Expose) this stand-in owns.
@@ -149,8 +216,54 @@ struct StandIn
         {
             UnifiedMemory::Instance().Unexpose(TitleAddress);
         }
+        else if (Type == Kind::Heap && TitleAddress != 0)
+        {
+            DescriptorRanges::Instance().Remove(TitleAddress);
+            Kernel::FreeThroughTitle(std::bit_cast<void*>(TitleAddress.load()), kDescriptorHeapAllocation);
+        }
     }
 };
+
+// The desktop handle for a title's CPU descriptor handle, or nothing if it's past the desktop heap.
+std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> DesktopHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
+                                                         std::string_view method) noexcept
+{
+    const uint64_t desktop = DescriptorRanges::Instance().ToDesktop(handle.ptr);
+    if (desktop == 0 && handle.ptr != 0)
+    {
+        Record(method, "descriptor past the desktop heap");
+        return std::nullopt;
+    }
+    return D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = desktop};
+}
+
+// A console resource description as the desktop takes it. The desktop's flags are the low byte; console-only
+// ones above it (0x20000 observed) are dropped. Layouts past the desktop's are console tilings (0x105
+// observed on 3D textures), which become UNKNOWN so the desktop picks its own.
+D3D12_RESOURCE_DESC DesktopDescription(const D3D12_RESOURCE_DESC& console, std::string_view method) noexcept
+{
+    constexpr auto kDesktopFlags = static_cast<D3D12_RESOURCE_FLAGS>(0xFF);
+    constexpr auto kLastDesktopLayout = D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
+    D3D12_RESOURCE_DESC desktop = console;
+    desktop.Flags = console.Flags & kDesktopFlags;
+    if (console.Layout > kLastDesktopLayout)
+    {
+        desktop.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
+    if (desktop.Flags != console.Flags || desktop.Layout != console.Layout)
+    {
+        try
+        {
+            Record(std::format("{} flags {:#x} layout {:#x}", method, static_cast<int>(console.Flags & ~kDesktopFlags),
+                               static_cast<int>(console.Layout)),
+                   "console-only flags or layout; the desktop's own used");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+    }
+    return desktop;
+}
 
 // Titles keep state of their own inside console command lists: a test title's compute passes write 32
 // bytes at offset 0x544 of each list it records into (observed by filling the memory after a list
@@ -766,6 +879,36 @@ HRESULT STDMETHODCALLTYPE DeviceCreateFence(const StandIn* self, UINT64 initialV
     return list == nullptr ? E_NOTIMPL : list->Close();
 }
 
+// Gives a new heap its place in the title's memory (DescriptorRanges), sized for the descriptors the
+// title asked for at the increment it's told. Without one, the title sees the desktop heap's start.
+// COM methods report failure through HRESULTs and never throw.
+[[gsl::suppress("f.6")]] void PlaceInTitleMemory(ID3D12Device& device, const D3D12_DESCRIPTOR_HEAP_DESC& desc,
+                                                 StandIn& heap) noexcept
+{
+    auto* const desktop = InnerAs<ID3D12DescriptorHeap>(&heap);
+    if (desktop == nullptr)
+    {
+        return;
+    }
+    const uint64_t increment = device.GetDescriptorHandleIncrementSize(desc.Type);
+    const uint64_t bytes = increment * desc.NumDescriptors;
+    void* const title = bytes == 0 ? nullptr : Kernel::AllocateThroughTitle(bytes, kDescriptorHeapAllocation);
+    if (title == nullptr)
+    {
+        return;
+    }
+    const DescriptorRange range{.Title = std::bit_cast<uint64_t>(title),
+                                .TitleBytes = bytes,
+                                .Desktop = desktop->GetCPUDescriptorHandleForHeapStart().ptr,
+                                .DesktopBytes = increment * desktop->GetDesc().NumDescriptors};
+    if (!DescriptorRanges::Instance().Add(range))
+    {
+        Kernel::FreeThroughTitle(title, kDescriptorHeapAllocation);
+        return;
+    }
+    heap.TitleAddress.store(range.Title);
+}
+
 // device slot 14: CreateDescriptorHeap. Observed at the known call as (description, the desktop
 // ID3D12DescriptorHeap IID, out pointer), the description reading Type 2 (RTV), 2 descriptors,
 // no flags: the desktop slot, with the desktop D3D12_DESCRIPTOR_HEAP_DESC layout.
@@ -778,7 +921,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self, const 
         Record("device::slot014", "no desktop device");
         return E_NOTIMPL;
     }
-    return CreateChild<ID3D12DescriptorHeap>(
+    const HRESULT created = CreateChild<ID3D12DescriptorHeap>(
         Kind::Heap, riid, heap, "device::CreateDescriptorHeap",
         [&](ComPtr<ID3D12DescriptorHeap>& created) noexcept
         {
@@ -820,6 +963,11 @@ HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self, const 
             }
             return result;
         });
+    if (SUCCEEDED(created) && desc != nullptr && heap != nullptr && *heap != nullptr)
+    {
+        PlaceInTitleMemory(*device, *desc, *static_cast<StandIn*>(*heap));
+    }
+    return created;
 }
 
 // device slot 15: GetDescriptorHandleIncrementSize. Observed at the known call with argument 2
@@ -964,31 +1112,18 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
         Record("device::slot133", "no desktop device, or no description");
         return E_NOTIMPL;
     }
-    // D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC with the sampler feedback region after it. The desktop's
-    // flags are the low byte; console-only ones above it (0x20000 observed) are dropped.
-    constexpr auto kDesktopFlags = static_cast<D3D12_RESOURCE_FLAGS>(0xFF);
-    if ((desc1->Flags & ~kDesktopFlags) != 0)
-    {
-        try
-        {
-            Record(std::format("device::CreateResourceAtAddress flags {:#x}",
-                               static_cast<int>(desc1->Flags & ~kDesktopFlags)),
-                   "console-only resource flags; dropped");
-        }
-        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
-        {
-        }
-    }
-    const D3D12_RESOURCE_DESC desc{.Dimension = desc1->Dimension,
-                                   .Alignment = desc1->Alignment,
-                                   .Width = desc1->Width,
-                                   .Height = desc1->Height,
-                                   .DepthOrArraySize = desc1->DepthOrArraySize,
-                                   .MipLevels = desc1->MipLevels,
-                                   .Format = desc1->Format,
-                                   .SampleDesc = desc1->SampleDesc,
-                                   .Layout = desc1->Layout,
-                                   .Flags = desc1->Flags & kDesktopFlags};
+    // D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC with the sampler feedback region after it.
+    const D3D12_RESOURCE_DESC desc = DesktopDescription(D3D12_RESOURCE_DESC{.Dimension = desc1->Dimension,
+                                                                            .Alignment = desc1->Alignment,
+                                                                            .Width = desc1->Width,
+                                                                            .Height = desc1->Height,
+                                                                            .DepthOrArraySize = desc1->DepthOrArraySize,
+                                                                            .MipLevels = desc1->MipLevels,
+                                                                            .Format = desc1->Format,
+                                                                            .SampleDesc = desc1->SampleDesc,
+                                                                            .Layout = desc1->Layout,
+                                                                            .Flags = desc1->Flags},
+                                                        "device::CreateResourceAtAddress");
     if (UnifiedMemory::Instance().Translate(address))
     {
         return DeviceCreatePlacedResourceX(self, address, &desc, D3D12_RESOURCE_STATE_COMMON, clear, riid, resource);
@@ -1033,7 +1168,12 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
 [[gsl::suppress("f.6")]] uint64_t STDMETHODCALLTYPE HeapGetCpuStart(const StandIn* self) noexcept
 {
     auto* const heap = InnerAs<ID3D12DescriptorHeap>(self);
-    return heap == nullptr ? 0 : heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (heap == nullptr)
+    {
+        return 0;
+    }
+    const uint64_t title = self->TitleAddress.load();
+    return title != 0 ? title : heap->GetCPUDescriptorHandleForHeapStart().ptr;
 }
 
 // device slot 20: CreateRenderTargetView. Observed as (back buffer stand-in, null, handle), twice,
@@ -1042,9 +1182,10 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
 DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                              D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
-    if (auto* const device = InnerAs<ID3D12Device>(self))
+    const auto desktop = DesktopHandle(handle, "device::CreateRenderTargetView");
+    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
-        device->CreateRenderTargetView(Unwrap<ID3D12Resource>(resource), desc, handle);
+        device->CreateRenderTargetView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
     }
 }
 
@@ -1053,9 +1194,10 @@ DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RE
 DeviceCreateShaderResourceView(const StandIn* self, void* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
-    if (auto* const device = InnerAs<ID3D12Device>(self))
+    const auto desktop = DesktopHandle(handle, "device::CreateShaderResourceView");
+    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
-        device->CreateShaderResourceView(Unwrap<ID3D12Resource>(resource), desc, handle);
+        device->CreateShaderResourceView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
     }
 }
 
@@ -1238,9 +1380,10 @@ ResourceGetGpuVirtualAddress(StandIn* self) noexcept
 DeviceCreateDepthStencilView(const StandIn* self, void* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                              D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
-    if (auto* const device = InnerAs<ID3D12Device>(self))
+    const auto desktop = DesktopHandle(handle, "device::CreateDepthStencilView");
+    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
-        device->CreateDepthStencilView(Unwrap<ID3D12Resource>(resource), desc, handle);
+        device->CreateDepthStencilView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
     }
 }
 
@@ -1272,10 +1415,37 @@ DeviceGetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* info, void* self
         Record("device::slot025", "not called with a return buffer and the device");
         return info;
     }
+    *info = D3D12_RESOURCE_ALLOCATION_INFO{.SizeInBytes = UINT64_MAX, .Alignment = 0};
     auto* const device = InnerAs<ID3D12Device>(static_cast<const StandIn*>(self));
-    *info = device == nullptr || descs == nullptr
-                ? D3D12_RESOURCE_ALLOCATION_INFO{.SizeInBytes = UINT64_MAX, .Alignment = 0}
-                : device->GetResourceAllocationInfo(visibleMask, count, descs);
+    if (device == nullptr || descs == nullptr)
+    {
+        return info;
+    }
+    try
+    {
+        std::vector<D3D12_RESOURCE_DESC> desktop;
+        desktop.reserve(count);
+        for (const D3D12_RESOURCE_DESC& desc : std::span(descs, count))
+        {
+            desktop.push_back(DesktopDescription(desc, "device::GetResourceAllocationInfo"));
+        }
+        *info = device->GetResourceAllocationInfo(visibleMask, count, desktop.data());
+        // A title may first ask for small (4 KiB) alignment, which the desktop refuses for most resources,
+        // and then ask again without it; only a refusal of the second is worth recording.
+        if (info->SizeInBytes == UINT64_MAX && count == 1 && desktop.front().Alignment == 0)
+        {
+            const D3D12_RESOURCE_DESC& desc = desktop.front();
+            Record(std::format("device::GetResourceAllocationInfo dimension {} format {} layout {} flags {:#x} "
+                               "size {}x{}x{} mips {} samples {}",
+                               static_cast<int>(desc.Dimension), static_cast<int>(desc.Format),
+                               static_cast<int>(desc.Layout), static_cast<int>(desc.Flags), desc.Width, desc.Height,
+                               desc.DepthOrArraySize, desc.MipLevels, desc.SampleDesc.Count),
+                   "refused description");
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the size stays UINT64_MAX, which callers treat as refused.
+    {
+    }
     return info;
 }
 
@@ -1520,10 +1690,11 @@ constexpr size_t SubobjectBytes(uint32_t type) noexcept
     const StandIn* self, void* resource, void* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
-    if (auto* const device = InnerAs<ID3D12Device>(self))
+    const auto desktop = DesktopHandle(handle, "device::CreateUnorderedAccessView");
+    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
         device->CreateUnorderedAccessView(Unwrap<ID3D12Resource>(resource), Unwrap<ID3D12Resource>(counter), desc,
-                                          handle);
+                                          *desktop);
     }
 }
 
@@ -1620,9 +1791,10 @@ ListSetComputeRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DES
                                                                           UINT8 stencil, UINT count,
                                                                           const D3D12_RECT* rects) noexcept
 {
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    const auto desktop = DesktopHandle(view, "list::ClearDepthStencilView");
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self); list != nullptr && desktop)
     {
-        list->ClearDepthStencilView(view, flags, depth, stencil, count, rects);
+        list->ClearDepthStencilView(*desktop, flags, depth, stencil, count, rects);
     }
 }
 
@@ -2176,10 +2348,40 @@ ListSetGraphicsRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DE
 ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single,
                        const D3D12_CPU_DESCRIPTOR_HANDLE* depth) noexcept
 {
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    if (list == nullptr)
     {
-        list->OMSetRenderTargets(count, targets, single, depth);
+        return;
     }
+    // One handle starts a contiguous range when `single` is set; otherwise one per target.
+    const UINT perTarget = single != FALSE ? std::min(count, 1U) : count;
+    const UINT given = targets == nullptr ? 0 : perTarget;
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> desktop{};
+    if (given > desktop.size())
+    {
+        return;
+    }
+    const std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> titleTargets(targets, given);
+    for (size_t index = 0; index < titleTargets.size(); ++index)
+    {
+        const auto handle = DesktopHandle(titleTargets.subspan(index).front(), "list::OMSetRenderTargets");
+        if (!handle)
+        {
+            return;
+        }
+        desktop.at(index) = *handle;
+    }
+    std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> desktopDepth;
+    if (depth != nullptr)
+    {
+        desktopDepth = DesktopHandle(*depth, "list::OMSetRenderTargets");
+        if (!desktopDepth)
+        {
+            return;
+        }
+    }
+    list->OMSetRenderTargets(count, given == 0 ? nullptr : desktop.data(), single,
+                             desktopDepth ? &*desktopDepth : nullptr);
 }
 
 // list slot 52: ClearRenderTargetView (desktop 48). Observed as (RTV handle, color, 0, null).
@@ -2188,9 +2390,10 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
                                                                           const FLOAT* color, UINT count,
                                                                           const D3D12_RECT* rects) noexcept
 {
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self); list != nullptr && color != nullptr)
+    const auto desktop = DesktopHandle(target, "list::ClearRenderTargetView");
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self); list != nullptr && color != nullptr && desktop)
     {
-        list->ClearRenderTargetView(target, color, count, rects);
+        list->ClearRenderTargetView(*desktop, color, count, rects);
     }
 }
 

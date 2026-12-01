@@ -107,6 +107,12 @@ void SetGraphicsMemory(GraphicsMemory memory) noexcept;
 using TitleExportLookup = uint64_t (*)(const char* symbol) noexcept;
 void SetTitleExportLookup(TitleExportLookup lookup) noexcept;
 
+// Memory from the title's own allocation routines (__XMemAllocationHooks__), as the console runtime gets
+// it for its own objects, so a title can choose where they go. Null if the title exports none or they
+// gave none. FreeThroughTitle hands such memory back.
+[[nodiscard]] void* AllocateThroughTitle(uint64_t size, uint64_t attributes) noexcept;
+void FreeThroughTitle(void* address, uint64_t attributes) noexcept;
+
 // Adds VirtualAlloc and VirtualFree to a kernel32 shim module. Undocumented allocation-type and
 // protection bits are reported (ReportPartialShim) and dropped, and a large-page request falls back
 // to normal pages when the process lacks the lock-pages privilege, which console titles never have
