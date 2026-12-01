@@ -56,6 +56,6 @@ ShaderTranslation TranslateNativeShader(std::span<const std::byte> container)
     {
         return {.Dxil = {}, .Reason = "not a native console shader"};
     }
-    return {.Dxil = {}, .Reason = "console GPU code isn't translated to DXIL yet (#56)"};
+    return {.Dxil = {}, .Reason = "console GPU code isn't translated to DXIL yet (#55)"};
 }
 } // namespace OpenEra::Graphics

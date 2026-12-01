@@ -21,6 +21,7 @@
 #include "App/Settings.h"
 #include "Core/Logger.h"
 #include "Graphics/GraphicsShims.h"
+#include "Kernel/CpuEmulation.h"
 #include "Kernel/ExitShims.h"
 #include "Kernel/GameRuntimeShims.h"
 #include "Kernel/ProcessShims.h"
@@ -194,6 +195,8 @@ class CrashReportingScope
 public:
     CrashReportingScope(Logger& logger, Kernel::StubRegistry& stubs) noexcept
     {
+        // Console CPU instructions this CPU lacks are emulated before any crash is reported.
+        Kernel::InstallCpuEmulation();
         Loader::ArmCrashReporting(logger, &OnTitleCrash, &stubs);
     }
 

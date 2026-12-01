@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -190,6 +191,49 @@ private:
     std::vector<DescriptorRange> m_ranges;
 };
 
+// A fence's value in memory titles read directly (fence slot 12), kept up to date: CPU signals write it, and GPU
+// signals reach it through a thread pool wait on the desktop fence's completion event.
+struct FenceMirror
+{
+    uint64_t* Value = nullptr; // In unified memory, so GPU commands can address it too.
+    HANDLE Event = nullptr;
+    HANDLE Wait = nullptr;
+    ComPtr<ID3D12Fence> Fence;
+
+    FenceMirror() = default;
+    FenceMirror(const FenceMirror&) = delete;
+    FenceMirror& operator=(const FenceMirror&) = delete;
+    FenceMirror(FenceMirror&&) = delete;
+    FenceMirror& operator=(FenceMirror&&) = delete;
+    ~FenceMirror()
+    {
+        if (Wait != nullptr)
+        {
+            UnregisterWaitEx(Wait, INVALID_HANDLE_VALUE);
+        }
+        if (Event != nullptr)
+        {
+            CloseHandle(Event);
+        }
+        if (Value != nullptr)
+        {
+            int freed = 0;
+            std::ignore = UnifiedMemory::Instance().Free(Value, 0, MEM_RELEASE, freed);
+        }
+    }
+
+    // Raises the value in memory to the fence's, never lowering it.
+    [[gsl::suppress("f.6")]] void Update() const noexcept
+    {
+        const uint64_t completed = Fence->GetCompletedValue();
+        const std::atomic_ref<uint64_t> value(*Value);
+        uint64_t seen = value.load();
+        while (seen < completed && !value.compare_exchange_weak(seen, completed))
+        {
+        }
+    }
+};
+
 struct StandIn
 {
     const SlotFunction* Vtable = nullptr;
@@ -213,6 +257,12 @@ struct StandIn
     std::unique_ptr<struct ListCommands> Commands;
     // Resources: the title's own memory counted for a committed resource (kResourceAllocation).
     void* TitleMemory = nullptr;
+    // Fences: the value in memory, once the title asks where it is, and the last value a queue signalled.
+    std::unique_ptr<FenceMirror> Mirror;
+    std::once_flag MirrorMade;
+    std::atomic<uint64_t> LastSignaled{0};
+    // Resources: the description the title made it with (console layout and flags), for GetDesc.
+    std::optional<D3D12_RESOURCE_DESC> ConsoleDesc;
     // Lists: the pipeline set last has no desktop pipeline (IsUntranslated), so draws and dispatches are skipped.
     mutable std::atomic<bool> SkipWork{false};
 
@@ -280,20 +330,128 @@ D3D12_RESOURCE_DESC DesktopDescription(const D3D12_RESOURCE_DESC& console, std::
     return desktop;
 }
 
+// The desktop device's support for a format (D3D12_FORMAT_SUPPORT1), asked once per format; nothing if it
+// can't be asked.
+std::optional<uint32_t> FormatSupport(DXGI_FORMAT format) noexcept
+{
+    try
+    {
+        static std::mutex lock;
+        static std::vector<std::optional<uint32_t>> known(256);
+        const auto index = static_cast<size_t>(format);
+        const std::scoped_lock guard(lock);
+        if (index < known.size() && known.at(index))
+        {
+            return known.at(index);
+        }
+        const auto device = UnifiedMemory::Instance().Device();
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT data{
+            .Format = format, .Support1 = D3D12_FORMAT_SUPPORT1_NONE, .Support2 = D3D12_FORMAT_SUPPORT2_NONE};
+        if (!device || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data))))
+        {
+            return std::nullopt;
+        }
+        const auto support = static_cast<uint32_t>(data.Support1);
+        if (index < known.size())
+        {
+            known.at(index) = support;
+        }
+        return support;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+// A description the desktop refused, without the render target, depth or unordered access its format doesn't
+// support there (console GPUs allow unordered access on formats desktop ones don't, such as B5G5R5A1). What's
+// dropped is recorded. Used only to try again after a refusal, so descriptions the desktop takes are left alone.
+D3D12_RESOURCE_DESC WithoutUnsupportedUses(D3D12_RESOURCE_DESC desc, std::string_view method) noexcept
+{
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Format == DXGI_FORMAT_UNKNOWN)
+    {
+        return desc;
+    }
+    D3D12_RESOURCE_FLAGS dropped = D3D12_RESOURCE_FLAG_NONE;
+    // The desktop never takes unordered access beside depth.
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0)
+    {
+        dropped |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+    // A typeless format's support is reported without the uses its typed views have; those are left as they are.
+    constexpr std::array<DXGI_FORMAT, 22> kTypeless{
+        DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32_TYPELESS, DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        DXGI_FORMAT_R32G32_TYPELESS,       DXGI_FORMAT_R32G8X24_TYPELESS,  DXGI_FORMAT_R10G10B10A2_TYPELESS,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS,     DXGI_FORMAT_R16G16_TYPELESS,    DXGI_FORMAT_R32_TYPELESS,
+        DXGI_FORMAT_R24G8_TYPELESS,        DXGI_FORMAT_R8G8_TYPELESS,      DXGI_FORMAT_R16_TYPELESS,
+        DXGI_FORMAT_R8_TYPELESS,           DXGI_FORMAT_BC1_TYPELESS,       DXGI_FORMAT_BC2_TYPELESS,
+        DXGI_FORMAT_BC3_TYPELESS,          DXGI_FORMAT_BC4_TYPELESS,       DXGI_FORMAT_BC5_TYPELESS,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS,     DXGI_FORMAT_B8G8R8X8_TYPELESS,  DXGI_FORMAT_BC6H_TYPELESS,
+        DXGI_FORMAT_BC7_TYPELESS};
+    const auto support = FormatSupport(desc.Format);
+    const bool known = support && std::ranges::find(kTypeless, desc.Format) == kTypeless.end();
+    struct Use
+    {
+        D3D12_RESOURCE_FLAGS Flag;
+        D3D12_FORMAT_SUPPORT1 Needs;
+    };
+    constexpr std::array<Use, 3> kUses{
+        Use{.Flag = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, .Needs = D3D12_FORMAT_SUPPORT1_RENDER_TARGET},
+        Use{.Flag = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, .Needs = D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL},
+        Use{.Flag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            .Needs = D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW}};
+    for (const Use& use : kUses)
+    {
+        if (known && (desc.Flags & use.Flag) != 0 && (*support & static_cast<uint32_t>(use.Needs)) == 0)
+        {
+            dropped |= use.Flag;
+        }
+    }
+    if (dropped != D3D12_RESOURCE_FLAG_NONE)
+    {
+        desc.Flags &= ~dropped;
+        try
+        {
+            Record(std::format("{} format {} flags {:#x}", method, static_cast<int>(desc.Format),
+                               static_cast<int>(dropped)),
+                   "not supported for the format on the desktop; dropped");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+    }
+    return desc;
+}
+
+// The description a title made a resource with, kept for GetDesc.
+void KeepConsoleDesc(HRESULT created, void** resource, const D3D12_RESOURCE_DESC& desc) noexcept
+{
+    if (SUCCEEDED(created) && resource != nullptr && *resource != nullptr)
+    {
+        static_cast<StandIn*>(*resource)->ConsoleDesc = desc;
+    }
+}
+
 // D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC with the sampler feedback region after it.
+constexpr D3D12_RESOURCE_DESC PlainDescription(const D3D12_RESOURCE_DESC1& desc) noexcept
+{
+    return D3D12_RESOURCE_DESC{.Dimension = desc.Dimension,
+                               .Alignment = desc.Alignment,
+                               .Width = desc.Width,
+                               .Height = desc.Height,
+                               .DepthOrArraySize = desc.DepthOrArraySize,
+                               .MipLevels = desc.MipLevels,
+                               .Format = desc.Format,
+                               .SampleDesc = desc.SampleDesc,
+                               .Layout = desc.Layout,
+                               .Flags = desc.Flags};
+}
+
 D3D12_RESOURCE_DESC DesktopDescription(const D3D12_RESOURCE_DESC1& console, std::string_view method) noexcept
 {
-    return DesktopDescription(D3D12_RESOURCE_DESC{.Dimension = console.Dimension,
-                                                  .Alignment = console.Alignment,
-                                                  .Width = console.Width,
-                                                  .Height = console.Height,
-                                                  .DepthOrArraySize = console.DepthOrArraySize,
-                                                  .MipLevels = console.MipLevels,
-                                                  .Format = console.Format,
-                                                  .SampleDesc = console.SampleDesc,
-                                                  .Layout = console.Layout,
-                                                  .Flags = console.Flags},
-                              method);
+    return DesktopDescription(PlainDescription(console), method);
 }
 
 // Titles keep state of their own inside console command lists: a test title's compute passes write 32
@@ -1054,11 +1212,24 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource(const StandIn* self, con
                 result = device->CreateCommittedResource(heap, flags & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, desc,
                                                          desktopState, clear, IID_PPV_ARGS(&created));
             }
+            if (FAILED(result) && desc != nullptr)
+            {
+                const D3D12_RESOURCE_DESC fitted = WithoutUnsupportedUses(*desc, "device::CreateCommittedResource");
+                const bool cleared = (fitted.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                                      D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+                result =
+                    device->CreateCommittedResource(heap, flags & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, &fitted, desktopState,
+                                                    cleared ? clear : nullptr, IID_PPV_ARGS(&created));
+            }
             return result;
         });
     if (SUCCEEDED(created) && resource != nullptr && *resource != nullptr)
     {
         static_cast<StandIn*>(*resource)->Display = (flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0;
+    }
+    if (desc != nullptr)
+    {
+        KeepConsoleDesc(created, resource, *desc);
     }
     return created;
 }
@@ -1126,6 +1297,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResourceX(const StandIn* self, D3D12
             Record("device::CreatePlacedResourceX unaligned buffer", "a view into its allocation's backing buffer");
         }
     }
+    KeepConsoleDesc(created, resource, *desc);
     return created;
 }
 
@@ -1147,7 +1319,10 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
     const D3D12_RESOURCE_DESC desc = DesktopDescription(*desc1, "device::CreateResourceAtAddress");
     if (UnifiedMemory::Instance().Translate(address))
     {
-        return DeviceCreatePlacedResourceX(self, address, &desc, D3D12_RESOURCE_STATE_COMMON, clear, riid, resource);
+        const HRESULT placed =
+            DeviceCreatePlacedResourceX(self, address, &desc, D3D12_RESOURCE_STATE_COMMON, clear, riid, resource);
+        KeepConsoleDesc(placed, resource, PlainDescription(*desc1));
+        return placed;
     }
     try
     {
@@ -1179,6 +1354,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
     {
         static_cast<StandIn*>(*resource)->TitleAddress.store(address);
     }
+    KeepConsoleDesc(created, resource, PlainDescription(*desc1));
     return created;
 }
 
@@ -1211,6 +1387,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
         const uint64_t bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         static_cast<StandIn*>(*resource)->TitleMemory = Kernel::AllocateThroughTitle(bytes, kResourceAllocation);
     }
+    KeepConsoleDesc(created, resource, PlainDescription(*desc1));
     return created;
 }
 
@@ -1252,6 +1429,215 @@ DeviceCreateShaderResourceView(const StandIn* self, void* resource, const D3D12_
     {
         device->CreateShaderResourceView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
     }
+}
+
+// device slot 22: CreateSampler (desktop slot).
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE DeviceCreateSampler(const StandIn* self, const D3D12_SAMPLER_DESC* desc,
+                                                                    D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    const auto desktop = DesktopHandle(handle, "device::CreateSampler");
+    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desc != nullptr && desktop)
+    {
+        device->CreateSampler(desc, *desktop);
+    }
+}
+
+// The console's sampler description (device slot 61), 27 words naming the GPU's sampler fields: flags,
+// magnification, minification, mip and depth filters, filter mode, three address modes, minimum and maximum
+// LOD, LOD bias, a second bias, anisotropy with its bias and threshold, comparison, border color, then tuning.
+struct alignas(4) ConsoleSamplerDesc
+{
+    std::array<uint32_t, 27> Words;
+};
+static_assert(sizeof(ConsoleSamplerDesc) == 108);
+
+// A console sampler description as the desktop's. Filters: point 0, bilinear 1, anisotropic point 2,
+// anisotropic bilinear 3 (magnification and minification); none 0, point 1, linear 2 (mip). Modes: plain 0,
+// minimum 1, maximum 2. Address modes and comparison functions are numbered as on the desktop.
+D3D12_SAMPLER_DESC DesktopSampler(const ConsoleSamplerDesc& console) noexcept
+{
+    const auto word = [&](size_t index) noexcept { return console.Words.at(index); };
+    const auto real = [&](size_t index) noexcept { return std::bit_cast<float>(console.Words.at(index)); };
+    const auto finite = [](float value, float fallback) noexcept
+    { return std::isnan(value) ? fallback : std::clamp(value, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX); };
+    const auto address = [&](size_t index) noexcept
+    {
+        const uint32_t mode = word(index);
+        return mode >= D3D12_TEXTURE_ADDRESS_MODE_WRAP && mode <= D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE
+                   ? static_cast<D3D12_TEXTURE_ADDRESS_MODE>(mode)
+                   : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    };
+    constexpr uint32_t kAnisotropicPoint = 2;
+    const uint32_t magnify = word(1);
+    const uint32_t minify = word(2);
+    const uint32_t mip = word(3);
+    const uint32_t mode = word(5);
+    const uint32_t compare = word(16);
+    const bool anisotropic = magnify >= kAnisotropicPoint || minify >= kAnisotropicPoint;
+    const auto linear = [](uint32_t filter) noexcept { return filter == 1 || filter == 3 ? 1U : 0U; };
+    // A real test (LESS to GREATER_EQUAL) makes a comparison sampler; never and always don't.
+    const bool compares = compare >= D3D12_COMPARISON_FUNC_LESS && compare <= D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    uint32_t reduction = compares ? 1U : 0U; // D3D12_FILTER_REDUCTION_TYPE
+    if (mode == 1 || mode == 2)
+    {
+        reduction = mode + 1; // Minimum, maximum.
+    }
+    constexpr uint32_t kAnisotropicFilter = 0x55;
+    const uint32_t filter =
+        anisotropic ? kAnisotropicFilter : (linear(minify) << 4U) | (linear(magnify) << 2U) | (mip == 2 ? 1U : 0U);
+    const float minLod = finite(real(9), 0.0F);
+    // Without a mip filter the console samples at the minimum LOD.
+    const float maxLod = mip == 0 ? minLod : std::max(finite(real(10), minLod), minLod);
+    const float bias = real(11);
+    return D3D12_SAMPLER_DESC{
+        .Filter = static_cast<D3D12_FILTER>((reduction << 7U) | filter),
+        .AddressU = address(6),
+        .AddressV = address(7),
+        .AddressW = address(8),
+        .MipLODBias = std::isnan(bias) ? 0.0F : std::clamp(bias, D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
+        .MaxAnisotropy = anisotropic ? std::clamp<uint32_t>(word(13), 1, D3D12_MAX_MAXANISOTROPY) : 1,
+        .ComparisonFunc = reduction == 1 ? static_cast<D3D12_COMPARISON_FUNC>(compare) : D3D12_COMPARISON_FUNC_NEVER,
+        .BorderColor = {real(17), real(18), real(19), real(20)},
+        .MinLOD = minLod,
+        .MaxLOD = maxLod};
+}
+
+// device slot 61: the console's CreateSampler, (ConsoleSamplerDesc, handle). Observed in a retail title
+// building samplers from its packed sampler states, then copying each into place with slot 24.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE DeviceCreateSamplerConsole(const StandIn* self,
+                                                                           const ConsoleSamplerDesc* desc,
+                                                                           D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
+{
+    if (desc != nullptr)
+    {
+        const D3D12_SAMPLER_DESC desktop = DesktopSampler(*desc);
+        DeviceCreateSampler(self, &desktop, handle);
+    }
+}
+
+// device slot 24: CopyDescriptorsSimple (desktop slot). Observed as (1, destination, source, 1 (sampler)).
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE DeviceCopyDescriptorsSimple(const StandIn* self, UINT count,
+                                                                            D3D12_CPU_DESCRIPTOR_HANDLE destination,
+                                                                            D3D12_CPU_DESCRIPTOR_HANDLE source,
+                                                                            D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
+{
+    const auto to = DesktopHandle(destination, "device::CopyDescriptorsSimple");
+    const auto from = DesktopHandle(source, "device::CopyDescriptorsSimple");
+    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && to && from && count != 0)
+    {
+        device->CopyDescriptorsSimple(count, *to, *from, type);
+    }
+}
+
+// device slot 23: CopyDescriptors (desktop slot), each range's start made the desktop's.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
+DeviceCopyDescriptors(const StandIn* self, UINT destinationRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* destinationStarts,
+                      const UINT* destinationSizes, UINT sourceRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* sourceStarts,
+                      const UINT* sourceSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
+{
+    auto* const device = InnerAs<ID3D12Device>(self);
+    if (device == nullptr || destinationStarts == nullptr || sourceStarts == nullptr)
+    {
+        return;
+    }
+    try
+    {
+        const auto desktop = [](std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> starts)
+        {
+            std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> handles;
+            handles.reserve(starts.size());
+            for (const auto start : starts)
+            {
+                handles.push_back(DesktopHandle(start, "device::CopyDescriptors").value_or(start));
+            }
+            return handles;
+        };
+        const auto to = desktop(std::span(destinationStarts, destinationRanges));
+        const auto from = desktop(std::span(sourceStarts, sourceRanges));
+        device->CopyDescriptors(destinationRanges, to.data(), destinationSizes, sourceRanges, from.data(), sourceSizes,
+                                type);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): nothing is copied if the handles can't be gathered.
+    {
+    }
+}
+
+// Page pools a title registered (device slot 74): 64 KiB pages it maps into tiled resources by index. A
+// handle is an index plus one; an unregistered pool leaves an empty entry.
+class PagePools
+{
+public:
+    static PagePools& Instance() noexcept
+    {
+        static PagePools pools;
+        return pools;
+    }
+    std::optional<uint64_t> Add(uint64_t address, uint32_t pages) noexcept
+    {
+        try
+        {
+            const std::scoped_lock lock(m_lock);
+            m_pools.emplace_back(Pool{.Address = address, .Pages = pages});
+            return m_pools.size();
+        }
+        catch (...)
+        {
+            return std::nullopt;
+        }
+    }
+    bool Remove(uint64_t handle) noexcept
+    {
+        const std::scoped_lock lock(m_lock);
+        if (handle == 0 || handle > m_pools.size() || !m_pools.at(handle - 1))
+        {
+            return false;
+        }
+        m_pools.at(handle - 1).reset();
+        return true;
+    }
+
+private:
+    struct Pool
+    {
+        uint64_t Address = 0;
+        uint32_t Pages = 0;
+    };
+    std::mutex m_lock;
+    std::vector<std::optional<Pool>> m_pools;
+};
+
+// device slot 74: registers a page pool, (address, 64 KiB page count, handle out). Observed in a retail title
+// registering the address space it maps its streaming pages into. Recorded; tiled mappings by page index aren't
+// made on the desktop yet.
+HRESULT STDMETHODCALLTYPE DeviceRegisterPagePool(const StandIn* /*self*/, uint64_t address, uint32_t pages,
+                                                 uint64_t* handle) noexcept
+{
+    constexpr uint64_t kPageBytes = 0x1'0000;
+    if (handle == nullptr || pages == 0 || address % kPageBytes != 0)
+    {
+        return E_INVALIDARG;
+    }
+    const auto added = PagePools::Instance().Add(address, pages);
+    if (!added)
+    {
+        return E_OUTOFMEMORY;
+    }
+    *handle = *added;
+    try
+    {
+        Record("device::RegisterPagePool",
+               std::format("{} pages at {:#x}; mapping by page index isn't done yet", pages, address));
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    return S_OK;
+}
+
+// device slot 75: unregisters a page pool slot 74 registered.
+HRESULT STDMETHODCALLTYPE DeviceUnregisterPagePool(const StandIn* /*self*/, uint64_t handle) noexcept
+{
+    return PagePools::Instance().Remove(handle) ? S_OK : E_INVALIDARG;
 }
 
 // The view description device slot 70 takes: a D3D12_SHADER_RESOURCE_VIEW_DESC, then the buffer's GPU address.
@@ -1360,7 +1746,7 @@ bool ResolveShader(D3D12_SHADER_BYTECODE& shader, std::vector<std::vector<std::b
 }
 
 // Gives the title a pipeline stand-in with no desktop pipeline, for one made from native console shaders: they
-// aren't translated to DXIL yet (#56). Lists skip the work recorded with it.
+// aren't translated to DXIL yet (#55). Lists skip the work recorded with it.
 HRESULT UntranslatedPipeline(REFIID riid, void** pipeline, std::string_view method) noexcept
 {
     if (pipeline == nullptr)
@@ -1375,7 +1761,7 @@ HRESULT UntranslatedPipeline(REFIID riid, void** pipeline, std::string_view meth
             Record(std::format("{} {}", method, FormatGuid(riid)), "asked for a console-only interface ID");
         }
         Record(std::format("{} native shaders", method),
-               "console GPU code, not translated to DXIL yet (#56); work using the pipeline is skipped");
+               "console GPU code, not translated to DXIL yet (#55); work using the pipeline is skipped");
         *pipeline = Wrap(Kind::PipelineState, nullptr);
         return S_OK;
     }
@@ -1423,7 +1809,7 @@ bool SkipsWork(const StandIn* list, std::string_view method) noexcept
     }
     try
     {
-        Record(std::format("{} with native shaders", method), "skipped; the pipeline isn't translated yet (#56)");
+        Record(std::format("{} with native shaders", method), "skipped; the pipeline isn't translated yet (#55)");
     }
     catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
     {
@@ -1592,6 +1978,27 @@ ResourceGetGpuVirtualAddress(StandIn* self) noexcept
     return exposed;
 }
 
+// resource slot 10: GetDesc (desktop slot), (this, return buffer). The description the title made the resource
+// with, console layout and flags included, which it hands to the texture layout library; the desktop's own for
+// resources made otherwise.
+[[gsl::suppress("f.6")]] D3D12_RESOURCE_DESC* STDMETHODCALLTYPE ResourceGetDesc(const StandIn* self,
+                                                                                D3D12_RESOURCE_DESC* desc) noexcept
+{
+    if (desc == nullptr)
+    {
+        return desc;
+    }
+    if (self != nullptr && self->ConsoleDesc)
+    {
+        *desc = *self->ConsoleDesc;
+    }
+    else if (auto* const resource = InnerAs<ID3D12Resource>(self))
+    {
+        *desc = resource->GetDesc();
+    }
+    return desc;
+}
+
 // queue slot 18: GetTimestampFrequency (desktop 16). Observed as (&frequency) before timing GPU work.
 [[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE QueueGetTimestampFrequency(const StandIn* self,
                                                                               UINT64* frequency) noexcept
@@ -1668,7 +2075,17 @@ DeviceGetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* info, void* self
         }
         *info = device->GetResourceAllocationInfo(visibleMask, count, desktop.data());
         // A title may first ask for small (4 KiB) alignment, which the desktop refuses for most resources,
-        // and then ask again without it; only a refusal of the second is worth recording.
+        // and then ask again without it; only a refusal of the second is worth retrying and recording.
+        const bool defaultAlignment =
+            std::ranges::all_of(desktop, [](const D3D12_RESOURCE_DESC& desc) { return desc.Alignment == 0; });
+        if (info->SizeInBytes == UINT64_MAX && defaultAlignment)
+        {
+            for (D3D12_RESOURCE_DESC& desc : desktop)
+            {
+                desc = WithoutUnsupportedUses(desc, "device::GetResourceAllocationInfo");
+            }
+            *info = device->GetResourceAllocationInfo(visibleMask, count, desktop.data());
+        }
         if (info->SizeInBytes == UINT64_MAX && count == 1 && desktop.front().Alignment == 0)
         {
             const D3D12_RESOURCE_DESC& desc = desktop.front();
@@ -1686,6 +2103,74 @@ DeviceGetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* info, void* self
     return info;
 }
 
+// device slot 108: GetResourceAllocationInfo2 (ID3D12Device8's), (return buffer, device, visible mask, count,
+// D3D12_RESOURCE_DESC1s, per-resource placements or null), the return buffer first as at slot 25. Observed
+// asking first with 4 KiB alignment and then without it, then breaking on a size past 32 bits.
+[[gsl::suppress("type.1"), gsl::suppress("f.6")]] D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE
+DeviceGetResourceAllocationInfo2(D3D12_RESOURCE_ALLOCATION_INFO* info, void* self, UINT visibleMask, UINT count,
+                                 const D3D12_RESOURCE_DESC1* descs, D3D12_RESOURCE_ALLOCATION_INFO1* each) noexcept
+{
+    if (info == nullptr || !IsStandIn(self) || static_cast<const StandIn*>(self)->Type != Kind::Device)
+    {
+        Record("device::slot108", "not called with a return buffer and the device");
+        return info;
+    }
+    *info = D3D12_RESOURCE_ALLOCATION_INFO{.SizeInBytes = UINT64_MAX, .Alignment = 0};
+    ComPtr<ID3D12Device4> device;
+    if (auto* const inner = InnerAs<ID3D12Device>(static_cast<const StandIn*>(self));
+        inner == nullptr || descs == nullptr || FAILED(inner->QueryInterface(IID_PPV_ARGS(&device))))
+    {
+        return info;
+    }
+    try
+    {
+        std::vector<D3D12_RESOURCE_DESC> desktop;
+        desktop.reserve(count);
+        for (const D3D12_RESOURCE_DESC1& desc : std::span(descs, count))
+        {
+            desktop.push_back(DesktopDescription(desc, "device::GetResourceAllocationInfo2"));
+        }
+        *info = device->GetResourceAllocationInfo1(visibleMask, count, desktop.data(), each);
+        const bool defaultAlignment =
+            std::ranges::all_of(desktop, [](const D3D12_RESOURCE_DESC& desc) { return desc.Alignment == 0; });
+        if (info->SizeInBytes == UINT64_MAX && defaultAlignment)
+        {
+            for (D3D12_RESOURCE_DESC& desc : desktop)
+            {
+                desc = WithoutUnsupportedUses(desc, "device::GetResourceAllocationInfo2");
+            }
+            *info = device->GetResourceAllocationInfo1(visibleMask, count, desktop.data(), each);
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the size stays UINT64_MAX, which callers treat as refused.
+    {
+    }
+    return info;
+}
+
+// device slots 57 and 67: pipeline creations from console descriptions, (description, riid, out). Slot 67's is
+// the root signature, (address, length) pairs that include the shader's native code and metadata, two
+// addresses and a hash; slot 57's adds the GPU's register state and an input layout. Their layouts aren't
+// known well enough to make a desktop pipeline, so they fail with `out` null; a retail title then makes the
+// same pipelines through the methods that are mapped.
+template <size_t Slot>
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE DeviceConsolePipeline(const StandIn* /*self*/, const void* /*desc*/,
+                                                                         REFIID /*riid*/, void** pipeline) noexcept
+{
+    if (pipeline != nullptr)
+    {
+        *pipeline = nullptr;
+    }
+    try
+    {
+        Record(std::format("device::slot{:03}", Slot), "console pipeline description, not known yet; refused");
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+    {
+    }
+    return E_NOTIMPL;
+}
+
 // device slot 29: CreatePlacedResource (desktop slot). Observed as (memory-heap stand-in, 0, buffer
 // description, COPY_DEST, null, riid, out) in the placed-resource aliasing check.
 HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResource(const StandIn* self, void* heap, UINT64 offset,
@@ -1699,12 +2184,27 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResource(const StandIn* self, void* 
         Record("device::slot029", "no desktop device");
         return E_NOTIMPL;
     }
-    return CreateChild<ID3D12Resource>(Kind::Resource, riid, resource, "device::CreatePlacedResource",
-                                       [&](ComPtr<ID3D12Resource>& created) noexcept
-                                       {
-                                           return device->CreatePlacedResource(Unwrap<ID3D12Heap>(heap), offset, desc,
-                                                                               state, clear, IID_PPV_ARGS(&created));
-                                       });
+    const HRESULT placed = CreateChild<ID3D12Resource>(
+        Kind::Resource, riid, resource, "device::CreatePlacedResource",
+        [&](ComPtr<ID3D12Resource>& created) noexcept
+        {
+            HRESULT result = device->CreatePlacedResource(Unwrap<ID3D12Heap>(heap), offset, desc, state, clear,
+                                                          IID_PPV_ARGS(&created));
+            if (FAILED(result) && desc != nullptr)
+            {
+                const D3D12_RESOURCE_DESC fitted = WithoutUnsupportedUses(*desc, "device::CreatePlacedResource");
+                const bool cleared = (fitted.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                                      D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+                result = device->CreatePlacedResource(Unwrap<ID3D12Heap>(heap), offset, &fitted, state,
+                                                      cleared ? clear : nullptr, IID_PPV_ARGS(&created));
+            }
+            return result;
+        });
+    if (desc != nullptr)
+    {
+        KeepConsoleDesc(placed, resource, *desc);
+    }
+    return placed;
 }
 
 // device slot 41: CreateCommandSignature (desktop slot). Observed as (description, null root signature,
@@ -2038,7 +2538,62 @@ ListSetComputeRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DES
 [[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE FenceSignal(const StandIn* self, UINT64 value) noexcept
 {
     auto* const fence = InnerAs<ID3D12Fence>(self);
-    return fence == nullptr ? E_NOTIMPL : fence->Signal(value);
+    if (fence == nullptr)
+    {
+        return E_NOTIMPL;
+    }
+    const HRESULT result = fence->Signal(value);
+    if (self->Mirror)
+    {
+        self->Mirror->Update();
+    }
+    return result;
+}
+
+// The thread pool passes the mirror it was registered with.
+[[gsl::suppress("f.23")]] void CALLBACK UpdateFenceMirror(void* mirror, BOOLEAN /*timedOut*/) noexcept
+{
+    static_cast<const FenceMirror*>(mirror)->Update();
+}
+
+// fence slot 12: the console fence's GPU address, where its value lives; titles read it there. GPU addresses are
+// the title's own addresses, so this is unified memory kept at the fence's value. 0 if it can't be made.
+[[gsl::suppress("f.6")]] uint64_t STDMETHODCALLTYPE FenceGetGpuAddress(StandIn* self) noexcept
+{
+    auto* const fence = InnerAs<ID3D12Fence>(self);
+    if (fence == nullptr)
+    {
+        return 0;
+    }
+    std::call_once(self->MirrorMade,
+                   [&]() noexcept
+                   {
+                       try
+                       {
+                           auto mirror = std::make_unique<FenceMirror>();
+                           mirror->Fence = fence;
+                           mirror->Value = static_cast<uint64_t*>(UnifiedMemory::Instance().Allocate(
+                               nullptr, sizeof(uint64_t), sizeof(uint64_t), 0, false));
+                           mirror->Event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                           if (mirror->Value == nullptr || mirror->Event == nullptr ||
+                               !RegisterWaitForSingleObject(&mirror->Wait, mirror->Event, &UpdateFenceMirror,
+                                                            mirror.get(), INFINITE, WT_EXECUTEDEFAULT))
+                           {
+                               Record("fence::GetGPUAddress", "no memory or wait for the fence's value");
+                               return;
+                           }
+                           *mirror->Value = fence->GetCompletedValue();
+                           if (const uint64_t pending = self->LastSignaled.load(); pending > *mirror->Value)
+                           {
+                               fence->SetEventOnCompletion(pending, mirror->Event);
+                           }
+                           self->Mirror = std::move(mirror);
+                       }
+                       catch (...) // NOLINT(bugprone-empty-catch): the title gets 0.
+                       {
+                       }
+                   });
+    return self->Mirror ? std::bit_cast<uint64_t>(self->Mirror->Value) : 0;
 }
 
 // queue slot 17: Wait (desktop 15). Observed as (fence stand-in, 1) in the GPU wait check.
@@ -2566,6 +3121,27 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
     return list->Reset(Unwrap<ID3D12CommandAllocator>(allocator), Unwrap<ID3D12PipelineState>(pipeline));
 }
 
+// list slot 139: the console's Reset, (allocator, pipeline, flags). The flags tune the console's command
+// memory. Newer console lists have two more methods before ExecuteIndirect, so their slots from 59 on are two
+// later than older titles' (ExecuteIndirect 61, DispatchMesh 129).
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE ListResetConsole(StandIn* self, void* allocator, void* pipeline,
+                                                                    uint32_t /*flags*/) noexcept
+{
+    return ListReset(self, allocator, pipeline);
+}
+
+// list slots 131 and 132: the console's pipeline syncs at the top and bottom of the pipe, (flags, control,
+// address, size): waits for earlier work and cache flushes. On the desktop, a barrier on all UAV work.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListPipelineSync(const StandIn* self, uint32_t /*flags*/,
+                                                                 uint32_t /*control*/, uint64_t /*address*/,
+                                                                 uint64_t /*size*/) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        WaitForEarlierWork(*list);
+    }
+}
+
 // list slot 26: ResourceBarrier (desktop slot). Observed as (2, barriers). Resources are unwrapped,
 // console-only states mapped, and a display resource moved to a presentable state is remembered.
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListResourceBarrier(StandIn* self, UINT count,
@@ -2813,7 +3389,25 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
 [[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE QueueSignal(const StandIn* self, void* fence, UINT64 value) noexcept
 {
     auto* const queue = InnerAs<ID3D12CommandQueue>(self);
-    return queue == nullptr ? E_NOTIMPL : queue->Signal(Unwrap<ID3D12Fence>(fence), value);
+    if (queue == nullptr)
+    {
+        return E_NOTIMPL;
+    }
+    auto* const desktop = Unwrap<ID3D12Fence>(fence);
+    const HRESULT result = queue->Signal(desktop, value);
+    if (SUCCEEDED(result) && desktop != nullptr && IsStandIn(fence))
+    {
+        auto* const standIn = static_cast<StandIn*>(fence);
+        uint64_t last = standIn->LastSignaled.load();
+        while (last < value && !standIn->LastSignaled.compare_exchange_weak(last, value))
+        {
+        }
+        if (standIn->Mirror)
+        {
+            desktop->SetEventOnCompletion(value, standIn->Mirror->Event);
+        }
+    }
+    return result;
 }
 
 // queue slot 32: the console's present, called once per frame between ExecuteCommandLists and Signal.
@@ -2871,6 +3465,15 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(133) = AsSlot(&DeviceCreateResourceAtAddress);
         table.at(127) = AsSlot(&DeviceCreateCommittedResource3);
         table.at(70) = AsSlot(&DeviceCreateShaderResourceViewAtAddress);
+        table.at(22) = AsSlot(&DeviceCreateSampler);
+        table.at(23) = AsSlot(&DeviceCopyDescriptors);
+        table.at(24) = AsSlot(&DeviceCopyDescriptorsSimple);
+        table.at(61) = AsSlot(&DeviceCreateSamplerConsole);
+        table.at(74) = AsSlot(&DeviceRegisterPagePool);
+        table.at(75) = AsSlot(&DeviceUnregisterPagePool);
+        table.at(108) = AsSlot(&DeviceGetResourceAllocationInfo2);
+        table.at(57) = AsSlot(&DeviceConsolePipeline<57>);
+        table.at(67) = AsSlot(&DeviceConsolePipeline<67>);
         table.at(62) = AsSlot(&DeviceCreateComputePipelineStateConsole);
         table.at(7) = AsSlot(&DeviceGetNodeCount);
         table.at(21) = AsSlot(&DeviceCreateDepthStencilView);
@@ -2905,6 +3508,9 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(86) = AsSlot(&ListCopyResource);
         table.at(35) = AsSlot(&ListSetComputeRootDescriptorTable);
         table.at(129) = AsSlot(&ListDispatchMesh);
+        table.at(131) = AsSlot(&ListPipelineSync);
+        table.at(132) = AsSlot(&ListPipelineSync);
+        table.at(139) = AsSlot(&ListResetConsole);
         table.at(61) = AsSlot(&ListExecuteIndirect);
         table.at(62) = AsSlot(&ListCopyMemory);
         table.at(63) = AsSlot(&ListFillMemory);
@@ -2932,10 +3538,13 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(8) = AsSlot(&FenceGetCompletedValue);
         table.at(9) = AsSlot(&FenceSetEventOnCompletion);
         table.at(10) = AsSlot(&FenceSignal);
+        table.at(12) = AsSlot(&FenceGetGpuAddress);
     }
     else if (kind == Kind::Allocator)
     {
         table.at(8) = AsSlot(&AllocatorReset);
+        // A console-only allocation callback (function, context): the desktop allocates its own command memory.
+        table.at(9) = &Ignore<9>;
     }
     else if (kind == Kind::Heap)
     {
@@ -2947,6 +3556,7 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(8) = AsSlot(&ResourceMap);
         table.at(9) = AsSlot(&ResourceUnmap);
         table.at(11) = AsSlot(&ResourceGetGpuVirtualAddress);
+        table.at(10) = AsSlot(&ResourceGetDesc);
     }
     return table;
 }

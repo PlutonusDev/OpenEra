@@ -1018,3 +1018,150 @@ TEST_CASE("Native console shaders never reach the desktop driver", "[graphics][c
     }
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
+
+TEST_CASE("Console samplers, page pools, fence addresses and resource descriptions", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    if (UnifiedMemory::Instance().Device() == nullptr)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    using OpenEra::Kernel::StubKind;
+    const auto hits = [&](const char* name) { return stubs.GetHitCount(StubKind::Win32Import, "d3d12_xs.dll", name); };
+
+    // device 61: a console sampler description (bilinear, linear mips, clamp) into a sampler heap.
+    const D3D12_DESCRIPTOR_HEAP_DESC samplerHeap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                                                 .NumDescriptors = 2,
+                                                 .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                                                 .NodeMask = 0};
+    void* heap = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(
+                slot(device, 14))(device, &samplerHeap, __uuidof(ID3D12DescriptorHeap), &heap) == S_OK);
+    const auto start = FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(slot(heap, 9))(heap);
+    std::array<uint32_t, 27> sampler{};
+    sampler.at(1) = 1;
+    sampler.at(2) = 1;
+    sampler.at(3) = 2;
+    sampler.at(6) = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.at(7) = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.at(8) = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.at(10) = std::bit_cast<uint32_t>(1000.0F);
+    using CreateSampler = void STDMETHODCALLTYPE(void*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    FromShimProc<CreateSampler>(slot(device, 61))(device, sampler.data(), D3D12_CPU_DESCRIPTOR_HANDLE{start});
+    // device 24: copied to the next slot.
+    const auto increment = FromShimProc<UINT STDMETHODCALLTYPE(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(slot(device, 15))(
+        device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    using CopySimple = void STDMETHODCALLTYPE(void*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                              D3D12_DESCRIPTOR_HEAP_TYPE);
+    FromShimProc<CopySimple>(slot(device, 24))(device, 1, D3D12_CPU_DESCRIPTOR_HANDLE{start + increment},
+                                               D3D12_CPU_DESCRIPTOR_HANDLE{start}, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+
+    // device 74 and 75: page pools are registered and unregistered by handle.
+    using Register = HRESULT STDMETHODCALLTYPE(void*, uint64_t, uint32_t, uint64_t*);
+    using Unregister = HRESULT STDMETHODCALLTYPE(void*, uint64_t);
+    uint64_t pool = 0;
+    REQUIRE(FromShimProc<Register>(slot(device, 74))(device, 0x10'0000'0000, 16, &pool) == S_OK);
+    CHECK(pool != 0);
+    uint64_t unaligned = 0;
+    CHECK(FromShimProc<Register>(slot(device, 74))(device, 0x10'0000'1000, 16, &unaligned) == E_INVALIDARG);
+    CHECK(FromShimProc<Unregister>(slot(device, 75))(device, pool) == S_OK);
+    CHECK(FromShimProc<Unregister>(slot(device, 75))(device, pool) == E_INVALIDARG);
+
+    // device 57 and 67: console pipeline descriptions are refused with `out` null.
+    void* pipeline = &pool;
+    using ConsolePipeline = HRESULT STDMETHODCALLTYPE(void*, const void*, REFIID, void**);
+    CHECK(FromShimProc<ConsolePipeline>(slot(device, 67))(device, sampler.data(), __uuidof(ID3D12PipelineState),
+                                                          &pipeline) == E_NOTIMPL);
+    CHECK(pipeline == nullptr);
+
+    // fence 12: the fence's value in memory, kept up to date by CPU and GPU signals.
+    void* fence = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(slot(device, 36))(
+                device, 1, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &fence) == S_OK);
+    const auto address = FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(slot(fence, 12))(fence);
+    REQUIRE(address != 0);
+    const auto value = [&] { return std::atomic_ref<uint64_t>(*std::bit_cast<uint64_t*>(address)).load(); };
+    CHECK(value() == 1);
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT64)>(slot(fence, 10))(fence, 5) == S_OK);
+    CHECK(value() == 5);
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    void* queue = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(
+                slot(device, 8))(device, &queueDesc, __uuidof(ID3D12CommandQueue), &queue) == S_OK);
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, void*, UINT64)>(slot(queue, 16))(queue, fence, 9) == S_OK);
+    for (int wait = 0; wait < 2000 && value() != 9; ++wait)
+    {
+        Sleep(1);
+    }
+    CHECK(value() == 9);
+
+    // device 108 and resource 10: sizes for D3D12_RESOURCE_DESC1, and a resource's description as made.
+    const D3D12_RESOURCE_DESC1 texture{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                       .Alignment = 0,
+                                       .Width = 64,
+                                       .Height = 64,
+                                       .DepthOrArraySize = 1,
+                                       .MipLevels = 1,
+                                       .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                                       .SampleDesc = {.Count = 1, .Quality = 0},
+                                       .Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105),
+                                       .Flags = D3D12_RESOURCE_FLAG_NONE,
+                                       .SamplerFeedbackMipRegion = {.Width = 0, .Height = 0, .Depth = 0}};
+    D3D12_RESOURCE_ALLOCATION_INFO info{};
+    using AllocationInfo2 = D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE(D3D12_RESOURCE_ALLOCATION_INFO*, void*,
+                                                                              UINT, UINT, const D3D12_RESOURCE_DESC1*,
+                                                                              D3D12_RESOURCE_ALLOCATION_INFO1*);
+    CHECK(FromShimProc<AllocationInfo2>(slot(device, 108))(&info, device, 0, 1, &texture, nullptr) == &info);
+    CHECK(info.SizeInBytes >= uint64_t{64} * 64 * 4);
+    CHECK(info.SizeInBytes < UINT32_MAX);
+    const D3D12_HEAP_PROPERTIES heapProperties{.Type = D3D12_HEAP_TYPE_DEFAULT,
+                                               .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                               .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                               .CreationNodeMask = 1,
+                                               .VisibleNodeMask = 1};
+    using CreateCommitted3 = HRESULT STDMETHODCALLTYPE(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                       const D3D12_RESOURCE_DESC1*, UINT, const D3D12_CLEAR_VALUE*,
+                                                       const void*, UINT, const DXGI_FORMAT*, REFIID, void**);
+    void* resource = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<CreateCommitted3>(slot(device, 127))(device, &heapProperties, D3D12_HEAP_FLAG_NONE, &texture,
+                                                              0, nullptr, nullptr, 0, nullptr, __uuidof(ID3D12Resource),
+                                                              &resource) == S_OK);
+    D3D12_RESOURCE_DESC described{};
+    using GetDesc = D3D12_RESOURCE_DESC* STDMETHODCALLTYPE(void*, D3D12_RESOURCE_DESC*);
+    CHECK(FromShimProc<GetDesc>(slot(resource, 10))(resource, &described) == &described);
+    CHECK(static_cast<uint32_t>(described.Layout) == 0x105);
+    CHECK(described.Width == 64);
+
+    // A format the desktop can't give unordered access to still gets a size, without it.
+    const D3D12_RESOURCE_DESC unordered{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                        .Alignment = 0,
+                                        .Width = 64,
+                                        .Height = 64,
+                                        .DepthOrArraySize = 1,
+                                        .MipLevels = 1,
+                                        .Format = DXGI_FORMAT_B5G5R5A1_UNORM,
+                                        .SampleDesc = {.Count = 1, .Quality = 0},
+                                        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                        .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    using AllocationInfo = D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE(D3D12_RESOURCE_ALLOCATION_INFO*, void*,
+                                                                             UINT, UINT, const D3D12_RESOURCE_DESC*);
+    FromShimProc<AllocationInfo>(slot(device, 25))(&info, device, 0, 1, &unordered);
+    CHECK(info.SizeInBytes != UINT64_MAX);
+    CHECK(hits("device::slot067") == 1);
+
+    for (void* const object : {resource, queue, fence, heap, device})
+    {
+        CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(object, 2))(object) == 0);
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}

@@ -13,7 +13,7 @@
 
 namespace OpenEra::Graphics
 {
-// When a title's native console shaders are translated to DXIL (#56), and so when pipelines made of them run.
+// When a title's native console shaders are translated to DXIL (#55), and so when pipelines made of them run.
 enum class ShaderMode : uint8_t
 {
     Off,     // Never: pipelines with native shaders stay stand-ins, and their work is skipped.

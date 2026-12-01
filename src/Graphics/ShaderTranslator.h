@@ -19,7 +19,7 @@ struct ShaderTranslation
     std::string Reason;
 };
 
-// Translates a native console shader to DXIL that any desktop driver takes. The translator itself is #56;
+// Translates a native console shader to DXIL that any desktop driver takes. The translator itself is #55;
 // until it lands, every shader comes back untranslated with the reason.
 [[nodiscard]] ShaderTranslation TranslateNativeShader(std::span<const std::byte> container);
 } // namespace OpenEra::Graphics

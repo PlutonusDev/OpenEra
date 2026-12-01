@@ -83,10 +83,10 @@ TEST_CASE("Native console shaders are told from desktop ones", "[graphics][shade
     CHECK_FALSE(IsNativeShader(desktop));
     CHECK_FALSE(IsNativeShader(Bytes("DXBC")));
     CHECK_FALSE(IsNativeShader({}));
-    // Translating isn't written yet (#56): every shader comes back with the reason.
+    // Translating isn't written yet (#55): every shader comes back with the reason.
     const auto translation = TranslateNativeShader(NativeContainer());
     CHECK(translation.Dxil.empty());
-    CHECK(translation.Reason.find("#56") != std::string::npos);
+    CHECK(translation.Reason.find("#55") != std::string::npos);
 }
 
 TEST_CASE("Shader modes and hashes", "[graphics][shaders]")
@@ -171,7 +171,7 @@ TEST_CASE("Baking translates remembered shaders and scans title files", "[graphi
     CHECK(result.Untranslated == 2);
     CHECK(result.Translated == 0);
     REQUIRE(result.Reasons.size() == 1);
-    CHECK(result.Reasons.begin()->first.find("#56") != std::string::npos);
+    CHECK(result.Reasons.begin()->first.find("#55") != std::string::npos);
 
     // A shader translated earlier is left as it is.
     const auto hash = HashShader(NativeContainer(2));

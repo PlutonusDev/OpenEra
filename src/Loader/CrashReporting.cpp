@@ -157,6 +157,53 @@ std::string DescribeException(uint32_t code, uint64_t address, std::span<const u
                        DescribeCodeAddress(address));
 }
 
+// Values on the stack that look like return addresses in a title module: right after a call instruction (E8 rel32,
+// FF /2 through a register, memory or a displacement). Title images have no unwind data the host walks (#98), so
+// this stands in for a back trace.
+namespace
+{
+[[gsl::suppress("type.1")]] std::string LikelyCallers(const CONTEXT& context)
+{
+    const auto* const manager = ModuleManager::Active();
+    if (manager == nullptr)
+    {
+        return {};
+    }
+    constexpr size_t kSlots = 2048;
+    constexpr size_t kMost = 16;
+    MEMORY_BASIC_INFORMATION region{};
+    if (VirtualQuery(std::bit_cast<const void*>(context.Rsp), &region, sizeof(region)) == 0)
+    {
+        return {};
+    }
+    const uint64_t end = std::bit_cast<uint64_t>(region.BaseAddress) + region.RegionSize;
+    const size_t slots = std::min<size_t>(kSlots, (end - context.Rsp) / sizeof(uint64_t));
+    const std::span stack(std::bit_cast<const uint64_t*>(context.Rsp), slots);
+    const auto afterCall = [](uint64_t value)
+    {
+        const auto byte = [&](uint64_t back) { return *std::bit_cast<const uint8_t*>(value - back); };
+        return byte(5) == 0xE8 || (byte(6) == 0xFF && (byte(5) & 0x38) == 0x10) ||
+               (byte(3) == 0xFF && (byte(2) & 0xF8) == 0x50) || (byte(2) == 0xFF && (byte(1) & 0xF8) == 0xD0);
+    };
+    std::string callers;
+    size_t found = 0;
+    for (const uint64_t value : stack)
+    {
+        if (found == kMost)
+        {
+            break;
+        }
+        if (manager->ImageBaseFor(value) == 0 || !afterCall(value))
+        {
+            continue;
+        }
+        callers += (found == 0 ? "" : ", ") + DescribeCodeAddress(value);
+        ++found;
+    }
+    return callers;
+}
+} // namespace
+
 // Logger calls don't throw; only their format strings are declared as possibly throwing.
 [[gsl::suppress("f.6")]] long FilterUnhandledException(void* exception) noexcept
 {
@@ -177,6 +224,13 @@ std::string DescribeException(uint32_t code, uint64_t address, std::span<const u
             if (auto* const log = state.Log.load())
             {
                 log->Error("Crash: unhandled exception {} on thread {}", description, GetCurrentThreadId());
+                if (pointers->ContextRecord != nullptr)
+                {
+                    if (const auto callers = LikelyCallers(*pointers->ContextRecord); !callers.empty())
+                    {
+                        log->Error("Crash: return addresses on the stack, innermost first: {}", callers);
+                    }
+                }
             }
         }
         catch (...) // NOLINT(bugprone-empty-catch): the title's filter, or the end of the process, still follows.
