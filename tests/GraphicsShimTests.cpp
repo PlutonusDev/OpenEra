@@ -19,6 +19,7 @@
 #include "Graphics/AdapterSelection.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/GraphicsShims.h"
+#include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
@@ -607,6 +608,15 @@ TEST_CASE("d3d12_xs configures virtual memory and serializes root signatures", "
     REQUIRE(serialize(&signature, &blob, &error) == S_OK);
     REQUIRE(blob);
     CHECK(blob->GetBufferSize() > 0);
+
+    // Console-only flags in the top byte are dropped and recorded.
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC console = signature;
+    console.Desc_1_1.Flags |= static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(0x0300'0000);
+    ComPtr<ID3DBlob> consoleBlob;
+    CHECK(serialize(&console, &consoleBlob, nullptr) == S_OK);
+    CHECK(consoleBlob);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "D3D12SerializeVersionedRootSignature flags 0x3000000") == 1);
 }
 
 TEST_CASE("Console device set-up: queues, custom heap properties and IDXGIDevice", "[graphics][console]")
@@ -773,6 +783,149 @@ TEST_CASE("Console descriptor heaps start in the title's memory", "[graphics][co
     CHECK(FromShimProc<AllocationInfo>(slot(device, 25))(&info, device, 0, 1, &volume) == &info);
     CHECK(info.SizeInBytes != UINT64_MAX);
     CHECK(info.SizeInBytes >= uint64_t{64} * 64 * 64 * 4);
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}
+
+namespace
+{
+// A title's allocation routines that count resource memory: allocator 128 in 64 KiB pages (2 in bits 14-15).
+struct TitleResources
+{
+    alignas(256) std::array<std::byte, 0x4'0000> Block{};
+    std::atomic<uint64_t> Asked{0};
+    std::atomic<int> Frees{0};
+};
+
+TitleResources& Resources() noexcept
+{
+    static TitleResources resources;
+    return resources;
+}
+
+PVOID WINAPI ResourceAlloc(SIZE_T size, ULONG64 attributes)
+{
+    if (((attributes >> 14) & 3) != 2 || ((attributes >> 16) & 0xFF) != 128 || size > Resources().Block.size())
+    {
+        return nullptr;
+    }
+    Resources().Asked = size;
+    return Resources().Block.data();
+}
+
+VOID WINAPI ResourceFree(PVOID address, ULONG64 /*attributes*/)
+{
+    if (address == Resources().Block.data())
+    {
+        ++Resources().Frees;
+    }
+}
+
+const std::array<uint64_t, 2> kResourceHooks = {std::bit_cast<uint64_t>(&ResourceAlloc),
+                                                std::bit_cast<uint64_t>(&ResourceFree)};
+
+uint64_t ResourceHooksLookup(const char* symbol) noexcept
+{
+    return std::string_view(symbol) == "__XMemAllocationHooks__" ? std::bit_cast<uint64_t>(kResourceHooks.data()) : 0;
+}
+
+// What device slot 70 takes: a shader resource view description, then the buffer's GPU address.
+struct BufferViewAtAddress
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC View;
+    D3D12_GPU_VIRTUAL_ADDRESS Address;
+};
+} // namespace
+
+TEST_CASE("Console committed resources count in the title's memory, and buffer views take GPU addresses",
+          "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    if (UnifiedMemory::Instance().Device() == nullptr)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+
+    // device 127: CreateCommittedResource3, with console-only flags. Its memory is counted through the title's
+    // allocation routines and handed back on release.
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT,
+                                     .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                     .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+                                     .CreationNodeMask = 1,
+                                     .VisibleNodeMask = 1};
+    const D3D12_RESOURCE_DESC1 texture{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                       .Alignment = 0,
+                                       .Width = 64,
+                                       .Height = 64,
+                                       .DepthOrArraySize = 1,
+                                       .MipLevels = 1,
+                                       .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                                       .SampleDesc = {.Count = 1, .Quality = 0},
+                                       .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                       .Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x30'0000) |
+                                                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                       .SamplerFeedbackMipRegion = {.Width = 0, .Height = 0, .Depth = 0}};
+    const D3D12_CLEAR_VALUE clear{.Format = DXGI_FORMAT_R8G8B8A8_UNORM, .Color = {0, 0, 0, 1}};
+    using CreateCommitted3 = HRESULT STDMETHODCALLTYPE(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                       const D3D12_RESOURCE_DESC1*, UINT, const D3D12_CLEAR_VALUE*,
+                                                       const void*, UINT, const DXGI_FORMAT*, REFIID, void**);
+    OpenEra::Kernel::SetTitleExportLookup(&ResourceHooksLookup);
+    void* resource = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    CHECK(FromShimProc<CreateCommitted3>(slot(device, 127))(device, &heap, D3D12_HEAP_FLAG_NONE, &texture, 2, &clear,
+                                                            nullptr, 0, nullptr, __uuidof(ID3D12Resource),
+                                                            &resource) == S_OK);
+    REQUIRE(resource != nullptr);
+    CHECK(Resources().Asked >= uint64_t{64} * 64 * 4);
+
+    // Every object's slot 6 is SetName.
+    CHECK(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, LPCWSTR)>(slot(resource, 6))(resource, L"target") == S_OK);
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(resource, 2))(resource) == 0);
+    CHECK(Resources().Frees == 1);
+    OpenEra::Kernel::SetTitleExportLookup(nullptr);
+
+    // device 70: a raw buffer view by GPU address, here in unified memory.
+    constexpr uint64_t k64K = 0x1'0000;
+    auto* const block = UnifiedMemory::Instance().Allocate(nullptr, k64K, k64K, 0, false);
+    REQUIRE(block != nullptr);
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                              .NumDescriptors = 1,
+                                              .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                                              .NodeMask = 0};
+    void* views = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(
+                slot(device, 14))(device, &heapDesc, __uuidof(ID3D12DescriptorHeap), &views) == S_OK);
+    const auto start = FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(slot(views, 9))(views);
+    BufferViewAtAddress view{.View = {.Format = DXGI_FORMAT_R32_TYPELESS,
+                                      .ViewDimension = D3D12_SRV_DIMENSION_BUFFER,
+                                      .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                      .Buffer = {.FirstElement = 0,
+                                                 .NumElements = k64K / 4,
+                                                 .StructureByteStride = 0,
+                                                 .Flags = D3D12_BUFFER_SRV_FLAG_RAW}},
+                             .Address = std::bit_cast<uint64_t>(block)};
+    using CreateViewAtAddress = void STDMETHODCALLTYPE(void*, const D3D12_RESOURCE_DESC*, const BufferViewAtAddress*,
+                                                       D3D12_CPU_DESCRIPTOR_HANDLE);
+    FromShimProc<CreateViewAtAddress>(slot(device, 70))(device, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{start});
+    const char* const refused = "device::CreateShaderResourceViewAtAddress";
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll", refused) == 0);
+    // An address outside GPU-visible memory is recorded, and nothing is written.
+    view.Address = 0x1000;
+    FromShimProc<CreateViewAtAddress>(slot(device, 70))(device, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{start});
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll", refused) == 1);
+
+    int freed = 0;
+    CHECK(UnifiedMemory::Instance().Free(block, 0, MEM_RELEASE, freed));
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(views, 2))(views) == 0);
     CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(device, 2))(device) == 0);
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
