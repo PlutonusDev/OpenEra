@@ -630,7 +630,7 @@ template <size_t Slot>
             Record(std::format("{}::slot{:03}", NameOf(self->Type), Slot),
                    std::format("recording stand-in; arguments {}, {}, {}, {}, {}; called from {:#x}", Describe(first),
                                Describe(second), Describe(third), Describe(fourth), Describe(fifth),
-                               reinterpret_cast<uintptr_t>(_ReturnAddress())));
+                               std::bit_cast<uintptr_t>(_ReturnAddress())));
         }
         catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
         {
@@ -1182,12 +1182,10 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
 // D3D12_RESOURCE_DESC1, initial barrier layout, clear value, protected session, castable format count and
 // formats, riid, out). Observed in a retail title's texture set-up with the desktop ID3D12Resource IID. It's
 // created as at slot 27, in COMMON as at slot 133.
-HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource3(const StandIn* self, const D3D12_HEAP_PROPERTIES* heap,
-                                                         D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC1* desc1,
-                                                         UINT /*layout*/, const D3D12_CLEAR_VALUE* clear,
-                                                         const void* session, UINT castableCount,
-                                                         const DXGI_FORMAT* /*castable*/, REFIID riid,
-                                                         void** resource) noexcept
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource3(
+    const StandIn* self, const D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC1* desc1,
+    UINT /*layout*/, const D3D12_CLEAR_VALUE* clear, const void* session, UINT castableCount,
+    const DXGI_FORMAT* /*castable*/, REFIID riid, void** resource) noexcept
 {
     if (desc1 == nullptr)
     {
