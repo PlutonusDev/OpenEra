@@ -246,6 +246,26 @@ TEST_CASE("Terminating a queue cancels what's queued, then reports", "[gdk][task
     }
 }
 
+// #131: a manual queue's callbacks reach the title only through its own dispatch calls, which return false
+// once terminated, so termination without waiting is finished before it returns.
+TEST_CASE("Terminating a manual queue without waiting cancels and reports before returning", "[gdk][taskqueue]")
+{
+    const Queue queue(Mode::Manual, Mode::Manual);
+    Log log;
+    Tagged work{.Target = &log, .Name = "work"};
+    Tagged completion{.Target = &log, .Name = "completion"};
+    Tagged delayed{.Target = &log, .Name = "delayed"};
+    REQUIRE(TaskQueueSubmitCallback(queue.Get(), Port::Completion, &completion, &Record) == kOk);
+    REQUIRE(TaskQueueSubmitCallback(queue.Get(), Port::Work, &work, &Record) == kOk);
+    REQUIRE(TaskQueueSubmitDelayedCallback(queue.Get(), Port::Work, 50, &delayed, &Record) == kOk);
+    const auto terminated = [](void* context) { static_cast<Log*>(context)->Add("terminated"); };
+
+    REQUIRE(TaskQueueTerminate(queue.Get(), false, &log, terminated) == kOk);
+    CHECK(log.Events ==
+          std::vector<std::string>{"delayed canceled", "work canceled", "completion canceled", "terminated"});
+    CHECK_FALSE(TaskQueueDispatch(queue.Get(), Port::Completion, 0));
+}
+
 TEST_CASE("Monitors see each submission", "[gdk][taskqueue]")
 {
     const Queue queue(Mode::Manual, Mode::Manual);

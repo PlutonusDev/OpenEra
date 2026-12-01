@@ -48,6 +48,7 @@ public:
     }
 
     [[nodiscard]] TaskQueueObject& Owner() const noexcept { return m_owner; }
+    [[nodiscard]] bool Manual() const noexcept { return m_mode == TaskQueueDispatchMode::Manual; }
 
     // Takes ownership of `entry` on success.
     int32_t Submit(const Entry& entry);
@@ -551,7 +552,10 @@ int32_t TaskQueueObject::Terminate(bool wait, void* context, TaskQueueTerminated
         }
         m_terminated = true;
     }
-    if (wait)
+    // A manual port's callbacks reach the title only through its own dispatch calls, which return false
+    // once the queue is terminated, so it's finished here, on the thread servicing the queue: pending
+    // callbacks are canceled and the termination callback has run by the time this returns.
+    if (wait || m_work->Manual() || m_completion->Manual())
     {
         FinishTermination(context, callback);
         return kOk;
