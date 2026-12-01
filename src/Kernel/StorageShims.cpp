@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <format>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,7 @@
 
 #include <Windows.h>
 
+#include "Kernel/FileRouting.h"
 #include "Kernel/Recording.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
@@ -62,6 +64,7 @@ struct StandIn
     const SlotFunction* Methods = nullptr;
     std::string_view Name;
     std::atomic<uint32_t> References{1};
+    HANDLE File = INVALID_HANDLE_VALUE; // A file's handle, open for reading.
 };
 
 StandIn* NewStandIn(const Vtable& methods, std::string_view name)
@@ -194,9 +197,62 @@ uint64_t FactoryCreateQueue(StandIn* /*self*/, uint64_t description, uint64_t ii
     }
 }
 
+constexpr Vtable kFileMethods = Unknown();
+
+// A title path opened for reading, through the title folder and its overlay (G: is the folder).
+HANDLE OpenTitleFile(const wchar_t* name)
+{
+    std::wstring host = name;
+    if (const auto path = FileRouting::InTitle(name))
+    {
+        const auto routed = FileRouting::ForRead(*path);
+        if (!routed.HostPath)
+        {
+            SetLastError(routed.Error);
+            return INVALID_HANDLE_VALUE;
+        }
+        host = *routed.HostPath;
+    }
+    return CreateFileW(host.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                       nullptr);
+}
+
+// factory slot 4: OpenFile(path, riid, out), observed with a G: path, as on the desktop.
+[[gsl::suppress("f.6")]] uint64_t FactoryOpenFile(StandIn* /*self*/, uint64_t path, uint64_t iid, uint64_t out,
+                                                  uint64_t /*fourth*/) noexcept
+{
+    if (out == 0 || path == 0)
+    {
+        return kPointer;
+    }
+    try
+    {
+        const auto* const name = std::bit_cast<const wchar_t*>(path);
+        auto* const file = OpenTitleFile(name);
+        const DWORD error = GetLastError();
+        Record(std::format("factory::OpenFile {}", Guid(iid)),
+               std::format("{} ({})", std::filesystem::path(name).string(),
+                           file == INVALID_HANDLE_VALUE ? std::format("error {}", error) : "opened"));
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            *std::bit_cast<StandIn**>(out) = nullptr;
+            return HRESULT_FROM_WIN32(error);
+        }
+        StandIn* const object = NewStandIn(kFileMethods, "file");
+        object->File = file;
+        *std::bit_cast<StandIn**>(out) = object;
+        return kOk;
+    }
+    catch (...)
+    {
+        return 0x8007'000E; // E_OUTOFMEMORY
+    }
+}
+
 constexpr Vtable FactoryMethods() noexcept
 {
     Vtable methods = Unknown();
+    methods.at(4) = &FactoryOpenFile;
     methods.at(8) = &FactorySetStagingBufferSize;
     methods.at(10) = &FactoryCreateQueue;
     return methods;

@@ -6,12 +6,14 @@ namespace OpenEra::Kernel
 {
 class ShimModule;
 
-// Documented VirtualAlloc allocation types and protections (Microsoft Learn:
-// VirtualAlloc, Memory Protection Constants).
-inline constexpr uint32_t kKnownAllocationTypes = 0x0000'1000 /*MEM_COMMIT*/ | 0x0000'2000 /*MEM_RESERVE*/ |
-                                                  0x0008'0000 /*MEM_RESET*/ | 0x0100'0000 /*MEM_RESET_UNDO*/ |
-                                                  0x0010'0000 /*MEM_TOP_DOWN*/ | 0x0020'0000 /*MEM_WRITE_WATCH*/ |
-                                                  0x0040'0000 /*MEM_PHYSICAL*/ | 0x2000'0000 /*MEM_LARGE_PAGES*/;
+// Documented VirtualAlloc and VirtualAlloc2 allocation types and protections (Microsoft Learn:
+// VirtualAlloc, VirtualAlloc2, Memory Protection Constants).
+inline constexpr uint32_t kMemReservePlaceholder = 0x0004'0000;
+inline constexpr uint32_t kMemReplacePlaceholder = 0x0000'4000;
+inline constexpr uint32_t kKnownAllocationTypes =
+    0x0000'1000 /*MEM_COMMIT*/ | 0x0000'2000 /*MEM_RESERVE*/ | 0x0008'0000 /*MEM_RESET*/ |
+    0x0100'0000 /*MEM_RESET_UNDO*/ | 0x0010'0000 /*MEM_TOP_DOWN*/ | 0x0020'0000 /*MEM_WRITE_WATCH*/ |
+    0x0040'0000 /*MEM_PHYSICAL*/ | 0x2000'0000 /*MEM_LARGE_PAGES*/ | kMemReservePlaceholder | kMemReplacePlaceholder;
 inline constexpr uint32_t kKnownProtections = 0x0000'00FF /*PAGE_NOACCESS ... PAGE_EXECUTE_WRITECOPY*/ |
                                               0x0000'0100 /*PAGE_GUARD*/ | 0x0000'0200 /*PAGE_NOCACHE*/ |
                                               0x0000'0400 /*PAGE_WRITECOMBINE*/ | 0x4000'0000 /*PAGE_TARGETS_INVALID*/;
@@ -100,6 +102,17 @@ struct GraphicsMemory
 
 void SetGraphicsMemory(GraphicsMemory memory) noexcept;
 
+// The address of an export of the title's executable, or 0 if it has none. The loader provides it, so
+// XMemAlloc can find the allocation routines a title exports.
+using TitleExportLookup = uint64_t (*)(const char* symbol) noexcept;
+void SetTitleExportLookup(TitleExportLookup lookup) noexcept;
+
+// Memory from the title's own allocation routines (__XMemAllocationHooks__), as the console runtime gets
+// it for its own objects, so a title can choose where they go. Null if the title exports none or they
+// gave none. FreeThroughTitle hands such memory back.
+[[nodiscard]] void* AllocateThroughTitle(uint64_t size, uint64_t attributes) noexcept;
+void FreeThroughTitle(void* address, uint64_t attributes) noexcept;
+
 // Adds VirtualAlloc and VirtualFree to a kernel32 shim module. Undocumented allocation-type and
 // protection bits are reported (ReportPartialShim) and dropped, and a large-page request falls back
 // to normal pages when the process lacks the lock-pages privilege, which console titles never have
@@ -109,6 +122,8 @@ bool AddMemoryExports(ShimModule& kernel32);
 
 // Adds XMemVirtualAlloc to an xmem shim module: VirtualAlloc with allocator attributes before the
 // protection. Graphics memory (by attribute or GPU protection) comes from GraphicsMemory, and address
-// limits are kept.
+// limits are kept. Also the general allocator: XMemAlloc and XMemFree call the routines the title
+// exports as __XMemAllocationHooks__ (its own allocator, which its middleware shares), or the default
+// allocator (XMemAllocDefault, XMemFreeDefault) if it exports none.
 bool AddXMemExports(ShimModule& xmem);
 } // namespace OpenEra::Kernel

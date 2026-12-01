@@ -731,3 +731,44 @@ TEST_CASE("GameInputCreate gives the host's GameInput, by name and by the consol
     REQUIRE(gameInput != nullptr);
     gameInput->Release();
 }
+
+TEST_CASE("The DirectStorage factory opens files and makes queues", "[gdk][storage]")
+{
+    ShimRegistry shims;
+    REQUIRE(RegisterGameRuntimeShims(shims));
+    const auto resolved = shims.Resolve("XCRDAPI.dll", "DStorageGetFactory");
+    REQUIRE(resolved.has_value());
+    using GetFactory = HRESULT WINAPI(const GUID*, void**);
+    auto* const getFactory = FromShimProc<GetFactory>(resolved->Export->Proc);
+    // The interface a retail title asks for.
+    constexpr GUID kFactoryX{.Data1 = 0x62959D11,
+                             .Data2 = 0xD45F,
+                             .Data3 = 0x4884,
+                             .Data4 = {0xA0, 0xA3, 0xF7, 0x86, 0x2E, 0xA2, 0x43, 0xAE}};
+    void* factory = nullptr;
+    REQUIRE(getFactory(&kFactoryX, &factory) == S_OK);
+    REQUIRE(factory != nullptr);
+
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    using SetStaging = HRESULT STDMETHODCALLTYPE(void*, uint32_t);
+    CHECK(FromShimProc<SetStaging>(slot(factory, 8))(factory, 0x200'0000) == S_OK);
+
+    using OpenFile = HRESULT STDMETHODCALLTYPE(void*, const wchar_t*, const GUID*, void**);
+    std::array<wchar_t, MAX_PATH> self{};
+    REQUIRE(GetModuleFileNameW(nullptr, self.data(), MAX_PATH) != 0);
+    void* file = nullptr;
+    CHECK(FromShimProc<OpenFile>(slot(factory, 4))(factory, self.data(), &kFactoryX, &file) == S_OK);
+    CHECK(file != nullptr);
+    void* missing = nullptr;
+    CHECK(FAILED(FromShimProc<OpenFile>(slot(factory, 4))(factory, L"Z:\\no\\such\\file.rpf", &kFactoryX, &missing)));
+    CHECK(missing == nullptr);
+
+    using CreateQueue = HRESULT STDMETHODCALLTYPE(void*, const void*, const GUID*, void**);
+    const std::array<uint64_t, 4> description{0, 0x3F, 0, 1};
+    void* queue = nullptr;
+    CHECK(FromShimProc<CreateQueue>(slot(factory, 10))(factory, description.data(), &kFactoryX, &queue) == S_OK);
+    CHECK(queue != nullptr);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}

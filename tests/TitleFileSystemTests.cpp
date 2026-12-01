@@ -38,6 +38,21 @@ TEST_CASE("Paths are mapped relative to the title folder", "[files]")
     CHECK_FALSE(files.TitleRelative(std::filesystem::path(title.Path().native() + L"-sibling") / "a.txt").has_value());
 }
 
+TEST_CASE("The console's G: and T: drives are the title folder and its temporary files", "[files]")
+{
+    const TempFolder title("ConsoleDrives");
+    const TempFolder overlay("ConsoleDrivesOverlay");
+    const TitleFileSystem files(title.Path(), overlay.Path());
+    using Path = std::optional<std::filesystem::path>;
+    CHECK(files.TitleRelative(L"G:\\data\\ui\\platform.ttpf") ==
+          Path(std::filesystem::path("data") / "ui" / "platform.ttpf"));
+    CHECK(files.TitleRelative(L"g:/levels.rpf") == Path(std::filesystem::path("levels.rpf")));
+    CHECK(files.TitleRelative(L"G:\\") == Path(std::filesystem::path(".")));
+    CHECK(files.TitleRelative(L"T:\\crash.log") == Path(std::filesystem::path(".openera-temp") / "crash.log"));
+    CHECK(TitleFileSystem::IsInternal(".openera-temp"));
+    CHECK_FALSE(files.TitleRelative(L"G:\\..\\outside.txt").has_value());
+}
+
 TEST_CASE("Writes copy to the overlay and leave the title folder unchanged", "[files]")
 {
     const TempFolder title("CopyOnWrite");
