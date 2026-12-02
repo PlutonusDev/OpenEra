@@ -29,8 +29,9 @@ public:
     static constexpr uint64_t kPageBytes = 0x1'0000;
     static constexpr uint64_t kClusterPages = 32; // 2 MiB.
     static constexpr uint64_t kFramesPerPage = kPageBytes / 0x1000;
-    // Sections are at most this large: CPU-visible heaps must be smaller than 4 GiB on some GPUs.
-    static constexpr uint64_t kLargestSectionPages = 0x8000; // 2 GiB.
+    // Sections are at most this large: the GPU locks a section's pages all at once when it opens it, which fails
+    // for a few GiB at a time.
+    static constexpr uint64_t kLargestSectionPages = 0x1000; // 256 MiB.
 
     // Told about sections and mappings, with this instance's lock held, so the GPU can see the same memory.
     struct GpuObserver
