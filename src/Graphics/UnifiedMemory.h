@@ -87,7 +87,14 @@ public:
     bool Commit(void* address, uint64_t size) noexcept;
 
     // The desktop GPU address for a title address, if it's in unified memory or an exposed range.
-    [[nodiscard]] std::optional<uint64_t> Translate(uint64_t title) const noexcept { return m_map.Translate(title); }
+    [[nodiscard]] std::optional<uint64_t> Translate(uint64_t title) noexcept
+    {
+        if (const auto desktop = m_map.Translate(title))
+        {
+            return desktop;
+        }
+        return m_closedSections.load(std::memory_order_acquire) != 0 ? OpenAt(title) : std::nullopt;
+    }
 
     // A desktop resource at title address `title` in unified memory (the console's placed resource at a
     // GPU address). Buffers share the memory; `offset` is set when the buffer had to be a view into a
@@ -103,7 +110,7 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource> Buffer;
         uint64_t Offset = 0;
     };
-    [[nodiscard]] std::optional<BufferRange> BufferAt(uint64_t title, uint64_t size) const;
+    [[nodiscard]] std::optional<BufferRange> BufferAt(uint64_t title, uint64_t size);
 
     // Title addresses for a desktop GPU range outside unified memory (a committed resource), so every
     // GPU address a title sees is in its own address space as on the console: reserved, never committed
@@ -114,6 +121,8 @@ public:
 
     // Console physical pages (Kernel::PhysicalMemory): each section's own view is opened as a heap, and title
     // addresses its pages are mapped at translate to that heap, so they're GPU-visible like unified memory.
+    // The GPU locks all of a section's pages in RAM when it opens it, so a section is opened the first time
+    // the GPU needs it.
     void AddSection(void* view, uint64_t bytes) noexcept;
     void RemoveSection(void* view) noexcept;
     // `bytes` at `title` now show `backing` in a section's view, or nothing if it's null.
@@ -159,6 +168,8 @@ private:
     [[nodiscard]] std::unique_ptr<Arena> MakeMappedArena(ID3D12Device& device, uint64_t size, MemoryPool pool,
                                                          bool dedicated, bool& refused) const;
     bool OpenPages(Arena& arena, ID3D12Device& desktop);
+    std::optional<uint64_t> OpenAt(uint64_t title) noexcept;
+    bool OpenSectionLocked(Arena& arena);
     Arena* ArenaAt(uint64_t view) const noexcept;
     bool Back(Arena& arena, ID3D12Device& device, D3D12_RESOURCE_FLAGS flags);
     bool MapBlock(const Block& block);
@@ -188,6 +199,8 @@ private:
     std::atomic<DeviceFactory> m_factory{nullptr};
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;
     Microsoft::WRL::ComPtr<IDXGIAdapter3> m_adapter;
+    // Sections with pages mapped that the GPU hasn't opened yet, or tried to.
+    std::atomic<uint64_t> m_closedSections{0};
     // Read by heaps made without the lock.
     std::atomic<uint64_t> m_maxBuffer{uint64_t{1} << 36};
     // The held bytes last logged, in GiB.

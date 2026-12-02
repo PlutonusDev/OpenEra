@@ -114,6 +114,7 @@ struct UnifiedMemory::Arena
     bool Dedicated = false; // Holds one block, and goes with it.
     bool Spanning = false;  // A part of a block larger than one heap: never kept as a spare.
     bool External = false;  // A physical memory section's own view: its blocks are mappings of its pages.
+    bool Refused = false;   // A section the GPU couldn't open.
     ComPtr<ID3D12Heap> Heap;
     // Buffers over the whole heap, each Piece bytes but the last.
     std::vector<ComPtr<ID3D12Resource>> Backing;
@@ -236,7 +237,7 @@ ID3D12Device* UnifiedMemory::DeviceLocked()
     // Pages allocated before the device are opened for it now.
     for (const auto& arena : m_arenas)
     {
-        if (arena->ByAddress() && !arena->Heap && !OpenPages(*arena, device))
+        if (arena->Pages != nullptr && !arena->Heap && !OpenPages(*arena, device))
         {
             ReportPartial("XMemVirtualAlloc GPU-visible", "memory the GPU couldn't open; plain memory");
         }
@@ -361,9 +362,18 @@ bool UnifiedMemory::OpenPages(Arena& arena, ID3D12Device& desktop)
     }
     if (FAILED(opened))
     {
-        // The GPU locks the pages, which can fail while physical memory is short.
-        Core::LogWarn("Unified memory: the GPU couldn't open {} MiB at {:#x}: {:#010x}", arena.Size >> 20, arena.Mapped,
-                      static_cast<uint32_t>(opened));
+        // The GPU locks the pages, which fails past its budget for system memory (about half of it).
+        DXGI_QUERY_VIDEO_MEMORY_INFO system{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO video{};
+        if (m_adapter)
+        {
+            std::ignore = m_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system);
+            std::ignore = m_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &video);
+        }
+        Core::LogWarn("Unified memory: the GPU couldn't open {} MiB at {:#x}: {:#010x} ({} of {} MiB of system memory "
+                      "and {} of {} MiB of video memory used)",
+                      arena.Size >> 20, arena.Mapped, static_cast<uint32_t>(opened), system.CurrentUsage >> 20,
+                      system.Budget >> 20, video.CurrentUsage >> 20, video.Budget >> 20);
         arena.Heap.Reset();
         return false;
     }
@@ -949,6 +959,10 @@ HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE
         const std::scoped_lock lock(m_mutex);
         offset = 0;
         const Block* const block = FindLocked(title);
+        if (block != nullptr && block->Home != nullptr)
+        {
+            OpenSectionLocked(*block->Home);
+        }
         if (!m_device || block == nullptr || block->Home == nullptr || !block->Home->Heap)
         {
             return E_INVALIDARG;
@@ -998,10 +1012,14 @@ HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE
     }
 }
 
-std::optional<UnifiedMemory::BufferRange> UnifiedMemory::BufferAt(uint64_t title, uint64_t size) const
+std::optional<UnifiedMemory::BufferRange> UnifiedMemory::BufferAt(uint64_t title, uint64_t size)
 {
     const std::scoped_lock lock(m_mutex);
     const Block* const block = FindLocked(title);
+    if (block != nullptr && block->Home != nullptr)
+    {
+        OpenSectionLocked(*block->Home);
+    }
     const uint64_t extent = block == nullptr ? 0 : ContiguousLocked(*block);
     if (block == nullptr || block->Home == nullptr || block->Home->Backing.empty() || size > extent ||
         title - block->Title > extent - size)
@@ -1098,8 +1116,15 @@ void UnifiedMemory::NoteGrowthLocked()
     if (const uint64_t gib = arenas >> 30; gib > m_loggedGiB)
     {
         m_loggedGiB = gib;
-        Core::LogInfo("Unified memory: {} MiB in {} arenas, {} MiB of it video memory; {} MiB of physical pages",
-                      arenas >> 20, m_arenas.size(), video >> 20, physical >> 20);
+        DXGI_QUERY_VIDEO_MEMORY_INFO system{};
+        if (m_adapter)
+        {
+            std::ignore = m_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system);
+        }
+        Core::LogInfo("Unified memory: {} MiB in {} arenas, {} MiB of it video memory; {} MiB of physical pages; the "
+                      "GPU uses {} of {} MiB of system memory",
+                      arenas >> 20, m_arenas.size(), video >> 20, physical >> 20, system.CurrentUsage >> 20,
+                      system.Budget >> 20);
     }
 }
 
@@ -1125,11 +1150,8 @@ void UnifiedMemory::AddSection(void* view, uint64_t bytes) noexcept
         arena->Size = bytes;
         arena->Dedicated = true;
         arena->External = true;
-        Arena& added = *m_arenas.emplace_back(std::move(arena));
-        if (m_device && !OpenPages(added, *m_device.Get()))
-        {
-            ReportPartial("XMemAllocatePhysicalPages", "pages the GPU couldn't open; only the CPU sees them");
-        }
+        m_arenas.emplace_back(std::move(arena));
+        m_closedSections.fetch_add(1, std::memory_order_release);
     }
     catch (...) // NOLINT(bugprone-empty-catch): the section stays CPU-only.
     {
@@ -1145,6 +1167,10 @@ void UnifiedMemory::RemoveSection(void* view) noexcept
         if (arena == nullptr)
         {
             return;
+        }
+        if (!arena->Heap && !arena->Refused)
+        {
+            m_closedSections.fetch_sub(1, std::memory_order_release);
         }
         for (auto block = m_blocks.begin(); block != m_blocks.end();)
         {
@@ -1195,6 +1221,48 @@ void UnifiedMemory::MapPhysical(uint64_t title, uint64_t bytes, const void* back
     catch (...) // NOLINT(bugprone-empty-catch): the mapping stays CPU-only.
     {
     }
+}
+
+// A section is opened when the GPU first needs one of its addresses.
+std::optional<uint64_t> UnifiedMemory::OpenAt(uint64_t title) noexcept
+{
+    try
+    {
+        const std::scoped_lock lock(m_mutex);
+        if (const Block* const block = FindLocked(title); block != nullptr && block->Home != nullptr)
+        {
+            OpenSectionLocked(*block->Home);
+        }
+        return m_map.Translate(title);
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+// Opens a section for the GPU, once, and maps the addresses its pages are mapped at. True if it's open.
+bool UnifiedMemory::OpenSectionLocked(Arena& arena)
+{
+    if (!arena.External || arena.Heap || arena.Refused || !m_device)
+    {
+        return arena.Heap != nullptr;
+    }
+    m_closedSections.fetch_sub(1, std::memory_order_release);
+    if (!OpenPages(arena, *m_device.Get()))
+    {
+        arena.Refused = true;
+        ReportPartial("XMemAllocatePhysicalPages", "pages the GPU couldn't open; only the CPU sees them");
+        return false;
+    }
+    for (const auto& [title, block] : m_blocks)
+    {
+        if (block.Home == &arena && !MapBlock(block))
+        {
+            ReportPartial("XMemMapPhysicalPages", "an address the GPU couldn't map; only the CPU sees it");
+        }
+    }
+    return true;
 }
 
 // How far a block's memory runs on in its arena: physical pages mapped in order are one range for the GPU too.
