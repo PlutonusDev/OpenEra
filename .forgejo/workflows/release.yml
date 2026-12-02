@@ -1,0 +1,291 @@
+# Forgejo copy of .github/workflows/release.yml for git.openera.space.
+#
+# Builds, tests and publishes a Forgejo release from the release branch, when a
+# pull request is merged into it or when run by hand. Direct pushes (including
+# pushes mirrored from GitHub) don't release.
+#
+# Version: the one given when run by hand; else CMakeLists.txt's project VERSION
+# if it's newer than the last tag; else the last tag bumped by the merged pull
+# request's "release: major" / "release: minor" label (patch otherwise).
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version (for example 0.2.0). Leave empty to work it out.
+        required: false
+        default: ''
+      bump:
+        description: Part to increment when no version is given and CMakeLists.txt isn't newer.
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+  # See ci.yml: needs an interactive desktop session, which the runner service doesn't have.
+  CTEST_EXCLUDE: '^Console device set-up: queues, custom heap properties and IDXGIDevice$'
+
+jobs:
+  check:
+    name: Release trigger and version
+    runs-on: windows-latest
+    outputs:
+      release: ${{ steps.trigger.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      previous: ${{ steps.version.outputs.previous }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run by hand on release, or a merged pull request into release
+        id: trigger
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{ Authorization = "token $env:TOKEN" }
+          $bump = ''
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch')
+          {
+              if ('${{ github.ref }}' -ne 'refs/heads/release')
+              {
+                  Write-Error 'Run this workflow on the release branch.'
+                  exit 1
+              }
+              $release = $true
+          }
+          else
+          {
+              $pull = $null
+              try { $pull = Invoke-RestMethod -Headers $headers "$env:API/commits/${{ github.sha }}/pull" } catch { }
+              $release = [bool]($pull -and $pull.merged -and $pull.base.ref -eq 'release')
+              $labels = @($pull.labels.name)
+              $bump = if ($labels -contains 'release: major') { 'major' }
+                      elseif ($labels -contains 'release: minor') { 'minor' }
+                      else { 'patch' }
+              if (-not $release) { '::notice::Not a merged pull request into release; nothing to release.' }
+          }
+          "release=$($release.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "bump=$bump" >> $env:GITHUB_OUTPUT
+
+      - name: Work out the version
+        id: version
+        if: steps.trigger.outputs.release == 'true'
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED: ${{ inputs.version }}
+          BUMP: ${{ inputs.bump || steps.trigger.outputs.bump }}
+        run: |
+          $headers = @{ Authorization = "token $env:TOKEN" }
+          $semver = '^(\d+)\.(\d+)\.(\d+)$'
+          $tags = @()
+          for ($page = 1; ; $page++)
+          {
+              $batch = @(Invoke-RestMethod -Headers $headers "$env:API/tags?limit=50&page=$page")
+              $tags += $batch.name
+              if ($batch.Count -lt 50) { break }
+          }
+          $tags = $tags | ForEach-Object { $_ -replace '^v', '' } | Where-Object { $_ -match $semver }
+          $last = $tags | Sort-Object { [version]$_ } | Select-Object -Last 1
+
+          $cmake = Get-Content CMakeLists.txt -Raw
+          if ($cmake -notmatch 'project\(OpenEra\s+VERSION\s+(\d+\.\d+\.\d+)')
+          {
+              Write-Error 'No project VERSION found in CMakeLists.txt.'
+              exit 1
+          }
+          $declared = $Matches[1]
+
+          if ($env:REQUESTED)
+          {
+              $version = $env:REQUESTED.TrimStart('v')
+              if ($version -notmatch $semver) { Write-Error "$env:REQUESTED isn't a MAJOR.MINOR.PATCH version."; exit 1 }
+          }
+          elseif (-not $last -or [version]$declared -gt [version]$last)
+          {
+              $version = $declared
+          }
+          else
+          {
+              $parts = ([version]$last)
+              $version = switch ($env:BUMP)
+              {
+                  'major' { "$($parts.Major + 1).0.0" }
+                  'minor' { "$($parts.Major).$($parts.Minor + 1).0" }
+                  default { "$($parts.Major).$($parts.Minor).$($parts.Build + 1)" }
+              }
+          }
+          if ($last -and [version]$version -le [version]$last)
+          {
+              Write-Error "v$version isn't newer than the last release, v$last."
+              exit 1
+          }
+          "Releasing v$version (last release: $(if ($last) { "v$last" } else { 'none' }))"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+          "previous=$(if ($last) { "v$last" })" >> $env:GITHUB_OUTPUT
+          "prerelease=$(([version]$version).Major -eq 0 ? 'true' : 'false')" >> $env:GITHUB_OUTPUT
+
+  test:
+    name: Build and test (${{ matrix.name }})
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: MSVC + Core Check
+            compiler: cl
+          - name: Clang-CL
+            compiler: clang-cl
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          . .github/scripts/Enter-VsDevShell.ps1
+          $compiler = if ('${{ matrix.compiler }}' -eq 'clang-cl') { $VsClangCl } else { 'cl' }
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_COMPILER=$compiler" `
+              "-DOPENERA_VERSION=${{ needs.check.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          . .github/scripts/Enter-VsDevShell.ps1
+          cmake --build build
+
+      - name: Test
+        shell: pwsh
+        run: |
+          . .github/scripts/Enter-VsDevShell.ps1
+          ctest --test-dir build --output-on-failure --no-tests=error -E $env:CTEST_EXCLUDE
+
+  release:
+    name: Publish ${{ needs.check.outputs.tag }}
+    needs: [check, test]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      PREVIOUS: ${{ needs.check.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the changelog lists commits since the previous tag.
+
+      - name: Build
+        shell: pwsh
+        run: |
+          . .github/scripts/Enter-VsDevShell.ps1
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENERA_BUILD_TESTS=OFF "-DOPENERA_VERSION=$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $reported = & build/src/App/openera.exe --version
+          if ($reported -ne "openera $env:VERSION") { Write-Error "openera reports '$reported'"; exit 1 }
+
+      # Commits since the last release, grouped like .github/release.yml by the labels on
+      # their Forgejo pull request (commits without one go under "Other changes").
+      - name: Changelog
+        shell: pwsh
+        run: |
+          $headers = @{ Authorization = "token $env:TOKEN" }
+          git fetch --tags --force --quiet
+          $range = if ($env:PREVIOUS -and (git tag --list $env:PREVIOUS)) { "$env:PREVIOUS..HEAD" } else { 'HEAD' }
+          $commits = @(git log --first-parent --format='%H%x09%s' $range)
+
+          $groups = [ordered]@{
+              'Breaking changes' = 'release: major'; 'New features' = 'enhancement'; 'Fixes' = 'bug'
+              'Title compatibility' = 'compatibility'; 'Documentation' = 'documentation'; 'Other changes' = '*'
+          }
+          $skip = 'skip-changelog', 'duplicate', 'invalid', 'wontfix'
+          $sorted = @{}; foreach ($g in $groups.Keys) { $sorted[$g] = @() }
+          foreach ($line in $commits)
+          {
+              $sha, $subject = $line -split "`t", 2
+              $pull = $null
+              try { $pull = Invoke-RestMethod -Headers $headers "$env:API/commits/$sha/pull" } catch { }
+              $labels = @($pull.labels.name)
+              if ($labels | Where-Object { $_ -in $skip }) { continue }
+              $entry = if ($pull) { "* $($pull.title) by @$($pull.user.login) in $($pull.html_url)" }
+                       else { "* $subject ($($sha.Substring(0, 7)))" }
+              $group = ($groups.Keys | Where-Object { $groups[$_] -ne '*' -and $labels -contains $groups[$_] } | Select-Object -First 1)
+              if (-not $group) { $group = 'Other changes' }
+              $sorted[$group] += $entry
+          }
+          $notes = @("## What's Changed")
+          foreach ($g in $groups.Keys) { if ($sorted[$g].Count) { $notes += @("### $g") + $sorted[$g] } }
+          if ($env:PREVIOUS) { $notes += @('', "**Full Changelog**: ${{ github.server_url }}/${{ github.repository }}/compare/$env:PREVIOUS...$env:TAG") }
+
+          $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          $intro = 'Windows x64 build of the openera launcher. Needs the Microsoft Visual C++ Redistributable (x64).'
+          ($intro, '', ($notes -join "`n")) -join "`n" | Set-Content -Encoding utf8NoBOM release-notes.md
+
+          # The cumulative changelog: this release, then every earlier one, newest first.
+          $sections = @("## OpenEra $env:VERSION ($date)", '', ($notes -join "`n"))
+          $earlier = @(Invoke-RestMethod -Headers $headers "$env:API/releases?limit=50") |
+              Where-Object { -not $_.draft } | Sort-Object { [datetime]$_.published_at } -Descending
+          foreach ($release in $earlier)
+          {
+              $published = ([datetime]$release.published_at).ToString('yyyy-MM-dd')
+              $sections += @('', "## OpenEra $($release.tag_name.TrimStart('v')) ($published)", '', $release.body)
+          }
+          (@('# Changelog', '') + $sections) -join "`n" | Set-Content -Encoding utf8NoBOM CHANGELOG.md
+          Get-Content release-notes.md
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $name = "OpenEra-$env:VERSION-win-x64"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          foreach ($file in 'build/src/App/openera.exe', 'build/src/App/OpenEraTlsSlot.dll',
+                            'README.md', 'COMPATIBILITY.md', 'CHANGELOG.md', 'LICENSE')
+          {
+              if (-not (Test-Path $file)) { Write-Error "Missing $file"; exit 1 }
+              Copy-Item $file $stage
+          }
+          $zip = "$name.zip"
+          Compress-Archive -Force -Path "$stage/*" -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Set-Content -Encoding ascii "$zip.sha256"
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Create release
+        shell: pwsh
+        run: |
+          $headers = @{ Authorization = "token $env:TOKEN" }
+          $zip = '${{ steps.package.outputs.zip }}'
+          $body = @{
+              tag_name = $env:TAG; target_commitish = '${{ github.sha }}'; name = "OpenEra $env:VERSION"
+              body = (Get-Content release-notes.md -Raw); draft = $false
+              prerelease = ('${{ needs.check.outputs.prerelease }}' -eq 'true')
+          } | ConvertTo-Json
+          $release = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json' -Body $body "$env:API/releases"
+          foreach ($file in $zip, "$zip.sha256", 'CHANGELOG.md')
+          {
+              $name = Split-Path $file -Leaf
+              Invoke-RestMethod -Method Post -Headers $headers -Form @{ attachment = Get-Item $file } `
+                  "$env:API/releases/$($release.id)/assets?name=$([uri]::EscapeDataString($name))" | Out-Null
+              "Uploaded $name"
+          }
+          "Published $($release.html_url)"
