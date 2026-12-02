@@ -44,14 +44,18 @@ TEST_CASE("Physical pages come in clusters and are freed back", "[memory][physic
     }
     PhysicalMemory physical;
     std::array<uint64_t, 70> pages{};
-    // Only whole 2 MiB clusters: 64 of the 70.
+    // Only whole 2 MiB clusters: 64 of the 70. Numbers are 4 KiB frames, 16 to a page.
+    constexpr uint64_t kFrames = PhysicalMemory::kFramesPerPage;
     REQUIRE(physical.Allocate(pages, true) == 64);
     for (size_t index = 1; index < 64; ++index)
     {
-        CHECK(pages.at(index) == (index % 32 == 0 ? pages.at(index) : pages.at(index - 1) + 1));
+        CHECK(pages.at(index) == (index % 32 == 0 ? pages.at(index) : pages.at(index - 1) + kFrames));
     }
-    CHECK(pages.front() % 32 == 0);
+    CHECK(pages.front() % (32 * kFrames) == 0);
     CHECK(physical.AllocatedPages() == 64);
+    // A number that isn't a page's first frame isn't a page.
+    const std::array inside = {pages.front() + 1};
+    CHECK_FALSE(physical.Free(inside));
     CHECK(physical.Free(std::span(pages).first(64)));
     CHECK(physical.AllocatedPages() == 0);
     CHECK_FALSE(physical.Free(std::span(pages).first(1))); // Already free.

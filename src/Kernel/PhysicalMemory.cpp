@@ -139,6 +139,15 @@ PhysicalMemory::Section* PhysicalMemory::SectionOf(uint64_t page) const
     return page - section->First < section->Pages ? section : nullptr;
 }
 
+std::optional<uint64_t> PhysicalMemory::PageOf(uint64_t number) noexcept
+{
+    if (number % kFramesPerPage != 0)
+    {
+        return std::nullopt;
+    }
+    return number / kFramesPerPage;
+}
+
 // Clears pages that were handed out before, through a view of their own.
 void PhysicalMemory::Zero(Section& section, uint64_t first, uint64_t count) noexcept
 {
@@ -188,7 +197,7 @@ uint64_t PhysicalMemory::Allocate(std::span<uint64_t> pages, bool clusters)
         Zero(*home, *first, run);
         for (uint64_t page = 0; page < run; ++page)
         {
-            pages.subspan(filled + page).front() = *first + page;
+            pages.subspan(filled + page).front() = (*first + page) * kFramesPerPage;
         }
         filled += run;
     }
@@ -200,10 +209,11 @@ bool PhysicalMemory::Free(std::span<const uint64_t> pages)
 {
     const std::scoped_lock lock(m_mutex);
     bool all = true;
-    for (const uint64_t page : pages)
+    for (const uint64_t number : pages)
     {
-        Section* const section = SectionOf(page);
-        if (section == nullptr || !section->Free.Free(page, 1))
+        const auto page = PageOf(number);
+        Section* const section = page ? SectionOf(*page) : nullptr;
+        if (section == nullptr || !section->Free.Free(page.value_or(0), 1))
         {
             all = false;
             continue;
@@ -349,10 +359,12 @@ void PhysicalMemory::UnmapEntry(Region& region, uint64_t entry) noexcept
     }
 }
 
-bool PhysicalMemory::MapEntry(Region& region, uint64_t entry, uint64_t page)
+bool PhysicalMemory::MapEntry(Region& region, uint64_t entry, uint64_t number)
 {
     const uint64_t pages = region.EntryBytes / kPageBytes;
-    const Section* const section = SectionOf(page);
+    const auto found = PageOf(number);
+    const uint64_t page = found.value_or(0);
+    const Section* const section = found ? SectionOf(page) : nullptr;
     if (section == nullptr || page + pages > section->First + section->Pages)
     {
         SetLastError(ERROR_INVALID_PARAMETER);

@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -13,8 +14,10 @@ namespace OpenEra::Kernel
 {
 // Console physical pages on desktop Windows. A title allocates page numbers, then maps them into
 // reservations, the same page at several addresses if it likes.
-// - A page is a 64 KiB frame of a pagefile section. Frames are numbered across sections and handed out
-//   by a range allocator, so a 2 MiB cluster is 32 consecutive frames of one section.
+// - A page is 64 KiB of a pagefile section. Pages are numbered across sections and handed out by a
+//   range allocator, so a 2 MiB cluster is 32 consecutive pages of one section.
+// - Titles see a page's number as its first 4 KiB frame, as on the console: a multiple of 16. They
+//   keep numbers shifted right by 4 and shift them back, so 64 KiB page numbers would alias.
 // - A reservation is a placeholder. Mapping a page there splits off the entry's placeholder and maps a
 //   view of the frame into it; unmapping puts the placeholder back.
 // - Views keep their section's pages alive, so freeing pages while they're mapped doesn't unmap them.
@@ -24,6 +27,7 @@ class PhysicalMemory
 public:
     static constexpr uint64_t kPageBytes = 0x1'0000;
     static constexpr uint64_t kClusterPages = 32; // 2 MiB.
+    static constexpr uint64_t kFramesPerPage = kPageBytes / 0x1000;
 
     // The process-wide instance. Never destroyed: views of its sections may outlive anything.
     [[nodiscard]] static PhysicalMemory& Instance() noexcept;
@@ -39,7 +43,7 @@ public:
     // Whether placeholders and section views are available (Windows 10 1803+).
     [[nodiscard]] static bool Supported() noexcept;
 
-    // Fills `pages` with zero-filled pages, in runs of kClusterPages consecutive numbers when
+    // Fills `pages` with the numbers of zero-filled pages, in runs of kClusterPages consecutive pages when
     // `clusters` is set (then only whole clusters). Returns how many it filled.
     [[nodiscard]] uint64_t Allocate(std::span<uint64_t> pages, bool clusters);
     // Returns pages Allocate gave out. False if any isn't allocated; the others are still freed.
@@ -70,8 +74,10 @@ private:
 
     Section* NewSection(uint64_t pages);
     Section* SectionOf(uint64_t page) const;
+    // A title's page number as the page it names, if it names one.
+    static std::optional<uint64_t> PageOf(uint64_t number) noexcept;
     static void Zero(Section& section, uint64_t first, uint64_t count) noexcept;
-    bool MapEntry(Region& region, uint64_t entry, uint64_t page);
+    bool MapEntry(Region& region, uint64_t entry, uint64_t number);
     static void UnmapEntry(Region& region, uint64_t entry) noexcept;
     Region* RegionOf(uint64_t address) const;
     // The reservation at `address`, taking in a placeholder the title made and split itself.
