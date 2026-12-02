@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <d3d12.h>
@@ -81,9 +82,19 @@ public:
     // VirtualFree for unified memory. False if `address` isn't in it; otherwise `result` is what
     // VirtualFree returns.
     bool Free(void* address, uint64_t size, uint32_t freeType, int& result) noexcept;
+    // VirtualAlloc(MEM_COMMIT) of unified memory, which stays committed: what was decommitted is cleared.
+    // False if `address` isn't in it.
+    bool Commit(void* address, uint64_t size) noexcept;
 
     // The desktop GPU address for a title address, if it's in unified memory or an exposed range.
-    [[nodiscard]] std::optional<uint64_t> Translate(uint64_t title) const noexcept { return m_map.Translate(title); }
+    [[nodiscard]] std::optional<uint64_t> Translate(uint64_t title) noexcept
+    {
+        if (const auto desktop = m_map.Translate(title))
+        {
+            return desktop;
+        }
+        return m_closedSections.load(std::memory_order_acquire) != 0 ? OpenAt(title) : std::nullopt;
+    }
 
     // A desktop resource at title address `title` in unified memory (the console's placed resource at a
     // GPU address). Buffers share the memory; `offset` is set when the buffer had to be a view into a
@@ -99,7 +110,7 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource> Buffer;
         uint64_t Offset = 0;
     };
-    [[nodiscard]] std::optional<BufferRange> BufferAt(uint64_t title, uint64_t size) const;
+    [[nodiscard]] std::optional<BufferRange> BufferAt(uint64_t title, uint64_t size);
 
     // Title addresses for a desktop GPU range outside unified memory (a committed resource), so every
     // GPU address a title sees is in its own address space as on the console: reserved, never committed
@@ -108,13 +119,23 @@ public:
     [[nodiscard]] uint64_t Expose(uint64_t desktop, uint64_t size) noexcept;
     void Unexpose(uint64_t title) noexcept;
 
+    // Console physical pages (Kernel::PhysicalMemory): each section's own view is opened as a heap, and title
+    // addresses its pages are mapped at translate to that heap, so they're GPU-visible like unified memory.
+    // The GPU locks all of a section's pages in RAM when it opens it, so a section is opened the first time
+    // the GPU needs it.
+    void AddSection(void* view, uint64_t bytes) noexcept;
+    void RemoveSection(void* view) noexcept;
+    // `bytes` at `title` now show `backing` in a section's view, or nothing if it's null.
+    void MapPhysical(uint64_t title, uint64_t bytes, const void* backing) noexcept;
+
     struct Statistics
     {
         uint64_t SystemBytes = 0; // In blocks the title holds.
         uint64_t VideoBytes = 0;
         uint64_t Allocations = 0;
         uint64_t Arenas = 0;
-        uint64_t ArenaBytes = 0; // Reserved by arenas, used or not.
+        uint64_t ArenaBytes = 0;    // Reserved by arenas, used or not.
+        uint64_t PhysicalBytes = 0; // Physical pages mapped where the GPU sees them.
     };
     [[nodiscard]] Statistics Stats() const;
     [[nodiscard]] std::optional<MemoryPool> PoolOf(const void* address) const;
@@ -132,25 +153,35 @@ private:
     };
 
     ID3D12Device* DeviceLocked();
-    void* AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
+    // These two may let `lock` go while a new heap is made. `reused` is how much of the block to clear.
+    void* AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit,
+                        std::unique_lock<std::mutex>& lock, uint64_t& reused);
+    void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool, std::unique_lock<std::mutex>& lock,
+                         uint64_t& reused);
     void* AllocateSpanning(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
-    void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool);
     struct PagesFreer
     {
         void operator()(void* pages) const noexcept;
     };
     using UniquePages = std::unique_ptr<void, PagesFreer>;
-    Arena* NewPageArena(UniquePages pages, uint64_t size, bool dedicated);
-    Arena* NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated);
-    bool OpenPages(Arena& arena);
-    bool Back(Arena& arena, D3D12_RESOURCE_FLAGS flags);
+    Arena* NewPageArena(UniquePages pages, uint64_t size, bool dedicated, std::unique_lock<std::mutex>* lock);
+    [[nodiscard]] std::unique_ptr<Arena> MakeMappedArena(ID3D12Device& device, uint64_t size, MemoryPool pool,
+                                                         bool dedicated, bool& refused) const;
+    bool OpenPages(Arena& arena, ID3D12Device& desktop);
+    std::optional<uint64_t> OpenAt(uint64_t title) noexcept;
+    bool OpenSectionLocked(Arena& arena);
+    Arena* ArenaAt(uint64_t view) const noexcept;
+    bool Back(Arena& arena, ID3D12Device& device, D3D12_RESOURCE_FLAGS flags);
     bool MapBlock(const Block& block);
     void UnmapBlock(const Block& block);
-    static void ZeroReused(Arena& arena, uint64_t offset, uint64_t size, void* cpu) noexcept;
+    static uint64_t ZeroReused(Arena& arena, uint64_t offset, uint64_t size) noexcept;
+    void NoteGrowthLocked();
     void Release(Block block);
-    void DestroyArena(Arena* arena);
+    void DestroyArena(Arena& arena);
     [[nodiscard]] bool VideoFits(uint64_t size) const;
     [[nodiscard]] const Block* FindLocked(uint64_t title) const;
+    [[nodiscard]] uint64_t ContiguousLocked(const Block& block) const;
+    std::vector<std::pair<uint64_t, uint64_t>> TakeDiscardedLocked(uint64_t start, uint64_t end);
 
     GpuAddressMap m_map;
     mutable std::mutex m_mutex;
@@ -162,11 +193,18 @@ private:
         uint64_t References = 0;
     };
     std::map<uint64_t, Exposure> m_exposures; // By desktop address.
+    // Decommitted ranges, start to end, to clear when they're committed again.
+    std::map<uint64_t, uint64_t> m_discarded;
     std::vector<std::unique_ptr<Arena>> m_arenas;
     std::atomic<DeviceFactory> m_factory{nullptr};
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;
     Microsoft::WRL::ComPtr<IDXGIAdapter3> m_adapter;
-    uint64_t m_maxBuffer = uint64_t{1} << 36;
+    // Sections with pages mapped that the GPU hasn't opened yet, or tried to.
+    std::atomic<uint64_t> m_closedSections{0};
+    // Read by heaps made without the lock.
+    std::atomic<uint64_t> m_maxBuffer{uint64_t{1} << 36};
+    // The held bytes last logged, in GiB.
+    uint64_t m_loggedGiB = 0;
     bool m_configured = false;
     bool m_videoPool = false;
     // The process's own pages can be opened as heaps here, and CPU-cached heaps can be made.

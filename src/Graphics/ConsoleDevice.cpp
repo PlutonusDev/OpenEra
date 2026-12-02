@@ -1443,8 +1443,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResourceX(const StandIn* self, D3D12
 
 // device slot 133: a resource at an address the title mapped itself, (address, D3D12_RESOURCE_DESC1,
 // initial barrier layout, clear value, riid, out). Observed placing a retail title's resources in physical
-// pages it mapped into placeholders of its own. In unified memory it's placed there, as at slot 44;
-// elsewhere the memory isn't GPU-visible, so a GPU-only resource stands in for it.
+// pages it mapped into placeholders of its own. In GPU-visible memory it's placed there, as at slot 44;
+// elsewhere, or across physical pages that aren't mapped in order, a GPU-only resource stands in for it.
 HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address,
                                                         const D3D12_RESOURCE_DESC1* desc1, UINT /*layout*/,
                                                         const D3D12_CLEAR_VALUE* clear, REFIID riid,
@@ -1461,8 +1461,11 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
     {
         const HRESULT placed =
             DeviceCreatePlacedResourceX(self, address, &desc, D3D12_RESOURCE_STATE_COMMON, clear, riid, resource);
-        KeepConsoleDesc(placed, resource, PlainDescription(*desc1));
-        return placed;
+        if (SUCCEEDED(placed))
+        {
+            KeepConsoleDesc(placed, resource, PlainDescription(*desc1));
+            return placed;
+        }
     }
     try
     {

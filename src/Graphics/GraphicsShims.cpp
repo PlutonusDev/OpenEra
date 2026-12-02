@@ -13,6 +13,7 @@
 #include "Graphics/TextureComputer.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
+#include "Kernel/PhysicalMemory.h"
 #include "Kernel/ShimGuard.h"
 #include "Kernel/ShimModule.h"
 
@@ -100,7 +101,14 @@ bool RegisterGraphicsShims(Kernel::ShimRegistry& shims, Kernel::StubRegistry* st
         {.Allocate = [](void* address, uint64_t size, uint64_t alignment, uint64_t limit, bool writeCombined) noexcept
          { return UnifiedMemory::Instance().Allocate(address, size, alignment, limit, writeCombined); },
          .Free = [](void* address, uint64_t size, uint32_t freeType, int& result) noexcept
-         { return UnifiedMemory::Instance().Free(address, size, freeType, result); }});
+         { return UnifiedMemory::Instance().Free(address, size, freeType, result); },
+         .Commit = [](void* address, uint64_t size) noexcept
+         { return UnifiedMemory::Instance().Commit(address, size); }});
+    Kernel::PhysicalMemory::Instance().SetGpuObserver(
+        {.SectionAdded = [](void* view, uint64_t bytes) noexcept { UnifiedMemory::Instance().AddSection(view, bytes); },
+         .SectionRemoved = [](void* view) noexcept { UnifiedMemory::Instance().RemoveSection(view); },
+         .Mapped = [](uint64_t address, uint64_t bytes, const void* backing) noexcept
+         { UnifiedMemory::Instance().MapPhysical(address, bytes, backing); }});
     Kernel::ShimModule dxgi("dxgi.dll", Kernel::StubKind::Win32Import);
     const bool dxgiExported = dxgi.Export("CreateDXGIFactory", Kernel::ToShimProc(&CreateDXGIFactoryShim)) &&
                               dxgi.Export("CreateDXGIFactory1", Kernel::ToShimProc(&CreateDXGIFactory1Shim)) &&
