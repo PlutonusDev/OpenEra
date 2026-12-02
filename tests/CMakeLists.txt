@@ -24,6 +24,7 @@ add_executable(OpenEraTests
     FileMemoryShimTests.cpp
     GameConfigTests.cpp
     GameRuntimeTests.cpp
+    Gfx10Rgba8LayoutTests.cpp
     GraphicsShimTests.cpp
     HostModulesTests.cpp
     ImageInitializerTests.cpp
