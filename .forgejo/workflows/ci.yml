@@ -85,16 +85,19 @@ jobs:
         with:
           fetch-depth: 0 # clang-tidy diffs a pull request against its base branch.
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
+      # actions/setup-python needs administrator rights on Windows, which the runner
+      # service doesn't have, so use the runner's system Python 3.12 with a per-job venv.
       - name: Install LLVM tools
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check "clang-format~=22.1.0" "clang-tidy~=22.1.0"
-          clang-format --version
-          clang-tidy --version
+          $venv = Join-Path $env:RUNNER_TEMP 'lint-venv'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$venv\Scripts\python.exe" -m pip install --disable-pip-version-check --quiet "clang-format~=22.1.0" "clang-tidy~=22.1.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$venv\Scripts" >> $env:GITHUB_PATH
+          & "$venv\Scripts\clang-format.exe" --version
+          & "$venv\Scripts\clang-tidy.exe" --version
 
       - name: clang-format
         shell: pwsh
