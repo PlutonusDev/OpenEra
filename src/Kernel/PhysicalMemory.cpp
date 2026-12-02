@@ -156,7 +156,7 @@ PhysicalMemory::Section* PhysicalMemory::NewSection(uint64_t pages)
 }
 
 // Called with the lock held, before the section goes.
-void PhysicalMemory::RemoveSection(const Section& section) noexcept
+void PhysicalMemory::RemoveSection(const Section& section) const noexcept
 {
     if (m_observer.SectionRemoved != nullptr && section.View)
     {
@@ -418,7 +418,7 @@ bool PhysicalMemory::Owns(const void* address) const
     return RegionOf(std::bit_cast<uint64_t>(address)) != nullptr;
 }
 
-void PhysicalMemory::UnmapEntry(Region& region, uint64_t entry) noexcept
+void PhysicalMemory::UnmapEntry(Region& region, uint64_t entry) const noexcept
 {
     if (region.Entries.at(entry) == EntryState::Mapped)
     {

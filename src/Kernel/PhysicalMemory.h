@@ -93,8 +93,8 @@ private:
     static std::optional<uint64_t> PageOf(uint64_t number) noexcept;
     static void Zero(Section& section, uint64_t first, uint64_t count) noexcept;
     bool MapEntry(Region& region, uint64_t entry, uint64_t number);
-    void UnmapEntry(Region& region, uint64_t entry) noexcept;
-    void RemoveSection(const Section& section) noexcept;
+    void UnmapEntry(Region& region, uint64_t entry) const noexcept;
+    void RemoveSection(const Section& section) const noexcept;
     Region* RegionOf(uint64_t address) const;
     // The reservation at `address`, taking in a placeholder the title made and split itself.
     Region* RegionOrPlaceholder(uint64_t address);

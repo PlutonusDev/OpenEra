@@ -263,10 +263,10 @@ TEST_CASE("Unified memory is shared by the CPU and the GPU", "[graphics][memory]
     CHECK(memory.Free(block + 0x1000, 0x1000, MEM_DECOMMIT, result));
     CHECK(result == TRUE);
     CHECK(memory.Translate(title + 0x1000).has_value());
-    CHECK(memory.Commit(block, 3 * 0x1000));
+    CHECK(memory.Commit(block, uint64_t{3} * 0x1000));
     CHECK(bytes.front() == 0xC3);
     CHECK(std::ranges::all_of(bytes.subspan(0x1000, 0x1000), [](uint8_t value) { return value == 0; }));
-    CHECK(bytes[0x2000] == 0x4D);
+    CHECK(bytes.subspan(0x2000).front() == 0x4D);
     CHECK(memory.Commit(block + 0x1000, 0x1000)); // Committed already: nothing to clear.
     CHECK_FALSE(memory.Commit(&result, 4));
     placed.Reset();
@@ -649,6 +649,7 @@ TEST_CASE("Unified memory is allocated and freed from many threads at once", "[g
     constexpr int kRounds = 40;
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
+    threads.reserve(kThreads);
     for (int thread = 0; thread < kThreads; ++thread)
     {
         threads.emplace_back(
@@ -686,15 +687,19 @@ TEST_CASE("Unified memory is allocated and freed from many threads at once", "[g
 namespace
 {
 // The unified memory a test's physical pages report to: observers are plain functions.
-UnifiedMemory* g_physicalTarget = nullptr;
+UnifiedMemory*& PhysicalTarget() noexcept
+{
+    static UnifiedMemory* target = nullptr;
+    return target;
+}
 
 OpenEra::Kernel::PhysicalMemory::GpuObserver ObserverFor(UnifiedMemory& memory)
 {
-    g_physicalTarget = &memory;
-    return {.SectionAdded = [](void* view, uint64_t bytes) noexcept { g_physicalTarget->AddSection(view, bytes); },
-            .SectionRemoved = [](void* view) noexcept { g_physicalTarget->RemoveSection(view); },
+    PhysicalTarget() = &memory;
+    return {.SectionAdded = [](void* view, uint64_t bytes) noexcept { PhysicalTarget()->AddSection(view, bytes); },
+            .SectionRemoved = [](void* view) noexcept { PhysicalTarget()->RemoveSection(view); },
             .Mapped = [](uint64_t address, uint64_t bytes, const void* backing) noexcept
-            { g_physicalTarget->MapPhysical(address, bytes, backing); }};
+            { PhysicalTarget()->MapPhysical(address, bytes, backing); }};
 }
 } // namespace
 
@@ -754,7 +759,7 @@ TEST_CASE("Physical pages are GPU-visible where they're mapped", "[graphics][mem
     upload->Unmap(0, nullptr);
     copier.Copy(*placed.Get(), offset, *upload.Get(), 0, 0x100);
     CHECK(bytes.front() == 0x5E);
-    CHECK(bytes[k2M + 0xFF] == 0x5E);
+    CHECK(bytes.subspan(k2M + 0xFF).front() == 0x5E);
 
     // Unmapping and releasing take the GPU's view away too.
     placed.Reset();

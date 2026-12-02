@@ -383,8 +383,8 @@ bool UnifiedMemory::Back(Arena& arena, ID3D12Device& device, D3D12_RESOURCE_FLAG
             const auto desc =
                 BufferDesc(std::min(piece, arena.Size - offset), flags | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             ComPtr<ID3D12Resource> buffer;
-            created = SUCCEEDED(device.CreatePlacedResource(arena.Heap.Get(), offset, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                                            nullptr, IID_PPV_ARGS(&buffer)));
+            created = SUCCEEDED(device.CreatePlacedResource(
+                arena.Heap.Get(), offset, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)));
             arena.Backing.push_back(std::move(buffer));
         }
         if (created)
@@ -551,8 +551,8 @@ void* UnifiedMemory::AllocatePages(void* address, uint64_t size, uint64_t alignm
 // mapping a heap takes the driver a while. Null if it can't be made; `refused` is set when this GPU has no
 // CPU-cached heaps at all.
 std::unique_ptr<UnifiedMemory::Arena> UnifiedMemory::MakeMappedArena(ID3D12Device& device, uint64_t size,
-                                                                      MemoryPool pool, bool dedicated,
-                                                                      bool& refused) const
+                                                                     MemoryPool pool, bool dedicated,
+                                                                     bool& refused) const
 {
     // One buffer, so the CPU mapping is one contiguous range.
     if (size > m_maxBuffer.load() || size > kLargestHeap || (pool == MemoryPool::Video && !VideoFits(size)))
@@ -592,9 +592,9 @@ std::unique_ptr<UnifiedMemory::Arena> UnifiedMemory::MakeMappedArena(ID3D12Devic
     ComPtr<ID3D12Device1> residency;
     if (pool == MemoryPool::Video && SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(&residency))))
     {
-        ID3D12Pageable* const pageable = arena->Heap.Get();
+        const std::array<ID3D12Pageable*, 1> pageables{arena->Heap.Get()};
         constexpr D3D12_RESIDENCY_PRIORITY kPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
-        std::ignore = residency->SetResidencyPriority(1, &pageable, &kPriority);
+        std::ignore = residency->SetResidencyPriority(1, pageables.data(), &kPriority);
     }
     arena->Mapped = std::bit_cast<uint64_t>(cpu);
     arena->Free = Core::RangeAllocator(arena->Mapped, size);
@@ -640,7 +640,11 @@ void* UnifiedMemory::AllocateMapped(uint64_t size, uint64_t alignment, MemoryPoo
         }
         // A heap of its own, with room to align the block in it. A large one has room for a 2 MiB-aligned
         // block too, so once freed it can be reused for a block of the same size at either page size.
-        const uint64_t room = size > kLargestShared ? std::max(alignment, kLargePage) : (alignment > kPage ? alignment : 0);
+        uint64_t room = alignment > kPage ? alignment : 0;
+        if (size > kLargestShared)
+        {
+            room = std::max(alignment, kLargePage);
+        }
         for (const uint64_t slack : {room, std::max(alignment, kPage) + room})
         {
             if (made || refused)
@@ -828,7 +832,8 @@ bool UnifiedMemory::Commit(void* address, uint64_t size) noexcept
         {
             return false;
         }
-        const uint64_t end = std::min(block->Title + block->Size, RoundUp(title + std::max<uint64_t>(size, 1), kSmallPage));
+        const uint64_t end =
+            std::min(block->Title + block->Size, RoundUp(title + std::max<uint64_t>(size, 1), kSmallPage));
         const auto cleared = TakeDiscardedLocked(title & ~(kSmallPage - 1), end);
         lock.unlock();
         for (const auto& [from, to] : cleared)

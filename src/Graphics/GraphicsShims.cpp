@@ -102,7 +102,8 @@ bool RegisterGraphicsShims(Kernel::ShimRegistry& shims, Kernel::StubRegistry* st
          { return UnifiedMemory::Instance().Allocate(address, size, alignment, limit, writeCombined); },
          .Free = [](void* address, uint64_t size, uint32_t freeType, int& result) noexcept
          { return UnifiedMemory::Instance().Free(address, size, freeType, result); },
-         .Commit = [](void* address, uint64_t size) noexcept { return UnifiedMemory::Instance().Commit(address, size); }});
+         .Commit = [](void* address, uint64_t size) noexcept
+         { return UnifiedMemory::Instance().Commit(address, size); }});
     Kernel::PhysicalMemory::Instance().SetGpuObserver(
         {.SectionAdded = [](void* view, uint64_t bytes) noexcept { UnifiedMemory::Instance().AddSection(view, bytes); },
          .SectionRemoved = [](void* view) noexcept { UnifiedMemory::Instance().RemoveSection(view); },

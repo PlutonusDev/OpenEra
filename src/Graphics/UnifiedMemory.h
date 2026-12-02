@@ -125,7 +125,7 @@ public:
         uint64_t VideoBytes = 0;
         uint64_t Allocations = 0;
         uint64_t Arenas = 0;
-        uint64_t ArenaBytes = 0; // Reserved by arenas, used or not.
+        uint64_t ArenaBytes = 0;    // Reserved by arenas, used or not.
         uint64_t PhysicalBytes = 0; // Physical pages mapped where the GPU sees them.
     };
     [[nodiscard]] Statistics Stats() const;
