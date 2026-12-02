@@ -440,6 +440,7 @@ RunOutcome Run(const CommandLine& line, const Config& config, const std::filesys
     OpenEra::App::LaunchOptions options;
     options.ReportDirectory = reportFolder;
     options.OpenEraVersion = kVersion;
+    options.Splash = config.GetBool(Setting::kSplash);
     options.Folder = *line.Folder;
     options.ExecutableId = config.GetString(Setting::kExecutable);
     options.Start = line.Start;

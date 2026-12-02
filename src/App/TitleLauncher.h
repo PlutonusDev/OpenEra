@@ -56,8 +56,10 @@ struct LaunchOptions
     std::vector<std::wstring> Arguments;
     // Where this run's summary.txt is kept current (see RunReport.h). Empty: no report.
     std::filesystem::path ReportDirectory;
-    // OpenEra's version, for the report.
+    // OpenEra's version, for the report and the splash.
     std::string OpenEraVersion;
+    // Show the splash over a console title's window while it starts (see Splash.h).
+    bool Splash = false;
 };
 
 struct LaunchResult

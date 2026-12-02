@@ -5,6 +5,8 @@ add_library(OpenEraApp STATIC
     RunReport.cpp
     Settings.h
     Settings.cpp
+    Splash.h
+    Splash.cpp
     TitleLauncher.h
     TitleLauncher.cpp)
 add_library(OpenEra::App ALIAS OpenEraApp)
