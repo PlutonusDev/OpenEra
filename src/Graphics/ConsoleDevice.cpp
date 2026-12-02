@@ -116,10 +116,19 @@ using SlotFunction = HRESULT(STDMETHODCALLTYPE*)(StandIn* self, uint64_t first, 
 struct Presentation;
 
 // Buffers GPU memory commands on a list use, kept until the list is reset, and their timestamp query.
+// A value a list writes to memory the GPU can't address: written by the CPU when the list is executed.
+struct CpuWrite
+{
+    uint64_t Address = 0;
+    uint64_t Value = 0;
+    size_t Bytes = 0;
+};
+
 struct ListCommands
 {
     std::vector<ComPtr<ID3D12Resource>> Scratch;
     ComPtr<ID3D12QueryHeap> Stamps;
+    std::vector<CpuWrite> CpuWrites;
 };
 
 // Console descriptor heaps live in the title's memory: the runtime asks the title's allocation routines
@@ -2923,7 +2932,11 @@ ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, U
         const auto range = ListBuffer(*self, address, sizeof(uint64_t));
         if (!range)
         {
-            Record("list::Write64BottomOfPipe address", "not in GPU-visible memory");
+            if ((flags & kBottomOfPipeTimestamp) == 0 && address != 0)
+            {
+                CommandsOf(*self).CpuWrites.push_back(
+                    CpuWrite{.Address = address, .Value = value, .Bytes = sizeof(uint64_t)});
+            }
             return;
         }
         ID3D12Resource* const buffer = range->Buffer.Get();
@@ -2969,6 +2982,58 @@ ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, U
     }
 }
 
+// list slot 71: write a 32-bit value once earlier work is done, (GPU address, value, flush, flags), as slot 72
+// writes 64 bits. Observed writing 0 into memory the title then reads.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListWrite32BottomOfPipe(StandIn* self,
+                                                                        D3D12_GPU_VIRTUAL_ADDRESS address, UINT value,
+                                                                        UINT /*flush*/, UINT /*flags*/) noexcept
+{
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    ComPtr<ID3D12GraphicsCommandList2> immediate;
+    if (self == nullptr || list == nullptr || address == 0 || FAILED(list->QueryInterface(IID_PPV_ARGS(&immediate))))
+    {
+        return;
+    }
+    try
+    {
+        const auto range = ListBuffer(*self, address, sizeof(uint32_t));
+        if (!range || range->Buffer == nullptr)
+        {
+            CommandsOf(*self).CpuWrites.push_back(CpuWrite{.Address = address, .Value = value, .Bytes = sizeof(value)});
+            return;
+        }
+        ID3D12Resource* const buffer = range->Buffer.Get();
+        const auto before = StateBarrier(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &before);
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER parameter{.Dest = buffer->GetGPUVirtualAddress() + range->Offset,
+                                                             .Value = value};
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        immediate->WriteBufferImmediate(1, &parameter, &mode);
+        const auto after = StateBarrier(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1, &after);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the write is dropped.
+    {
+    }
+}
+
+// list slot 146: the enhanced barriers, (group count, groups). Every desktop use of a resource moves it to the
+// state it needs first, so only their ordering matters: a barrier on all UAV work.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListBarrierGroups(const StandIn* self, UINT count,
+                                                                  const void* /*groups*/) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self); list != nullptr && count != 0)
+    {
+        WaitForEarlierWork(*list);
+    }
+}
+
+// list slot 101: a console driver hint, (feature, value). None apply on the desktop.
+uint64_t STDMETHODCALLTYPE ListDriverHint(const StandIn* /*self*/, uint64_t /*feature*/, uint64_t /*value*/) noexcept
+{
+    return 0;
+}
+
 // ---- Compute -----------------------------------------------------------------
 // Matched against a test title's compute passes, each recorded with its arguments: pipeline, root
 // signature, root constants, two root UAVs from GetGPUVirtualAddress, a dispatch with timestamps
@@ -2985,6 +3050,13 @@ ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, U
     {
         list->Dispatch(x, y, z);
     }
+}
+
+// list slot 80: the console's dispatch, (x, y, z, flags); the flags tune the console's thread launch.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListDispatchConsole(const StandIn* self, UINT x, UINT y, UINT z,
+                                                                    UINT /*flags*/) noexcept
+{
+    ListDispatch(self, x, y, z);
 }
 
 // list slot 15: CopyBufferRegion (desktop slot). Observed as (readback buffer, 0, results buffer, 0, size).
@@ -3116,6 +3188,7 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
     if (self->Commands)
     {
         self->Commands->Scratch.clear();
+        self->Commands->CpuWrites.clear();
     }
     self->SkipWork = IsUntranslated(pipeline);
     return list->Reset(Unwrap<ID3D12CommandAllocator>(allocator), Unwrap<ID3D12PipelineState>(pipeline));
@@ -3379,10 +3452,32 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
             }
         }
         queue->ExecuteCommandLists(count, desktop.data());
+        // Values the lists write to memory the GPU can't address, written now, in list order.
+        for (const void* const list : std::span(lists, count))
+        {
+            const auto* const standIn = IsStandIn(list) ? static_cast<const StandIn*>(list) : nullptr;
+            if (standIn == nullptr || !standIn->Commands)
+            {
+                continue;
+            }
+            for (const CpuWrite& write : standIn->Commands->CpuWrites)
+            {
+                std::memcpy(std::bit_cast<void*>(write.Address), &write.Value, write.Bytes);
+            }
+        }
     }
     catch (...) // NOLINT(bugprone-empty-catch): nothing is executed if the list can't be built.
     {
     }
+}
+
+// queue slot 35: the console's ExecuteCommandLists, (count, lists, frame token, flags). Frames are paced by
+// OpenEra's own presentation, so it runs as a plain execution.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE QueueExecuteCommandListsConsole(StandIn* self, UINT count,
+                                                                                void* const* lists, uint64_t /*token*/,
+                                                                                UINT /*flags*/) noexcept
+{
+    QueueExecuteCommandLists(self, count, lists);
 }
 
 // queue slot 16: Signal (desktop 14). Observed as (fence stand-in, value) after each frame.
@@ -3408,6 +3503,15 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
         }
     }
     return result;
+}
+
+// queue slot 34: the console's Signal, (fence, value, bottom-of-pipe and top-of-pipe sync settings). The settings
+// tune when the console's GPU flushes its caches; the desktop signals after all earlier work.
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE QueueSignalConsole(const StandIn* self, void* fence, UINT64 value,
+                                                                      const void* /*bottom*/,
+                                                                      const void* /*top*/) noexcept
+{
+    return QueueSignal(self, fence, value);
 }
 
 // queue slot 32: the console's present, called once per frame between ExecuteCommandLists and Signal.
@@ -3510,6 +3614,16 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(129) = AsSlot(&ListDispatchMesh);
         table.at(131) = AsSlot(&ListPipelineSync);
         table.at(132) = AsSlot(&ListPipelineSync);
+        table.at(71) = AsSlot(&ListWrite32BottomOfPipe);
+        table.at(80) = AsSlot(&ListDispatchConsole);
+        table.at(101) = AsSlot(&ListDriverHint);
+        table.at(146) = AsSlot(&ListBarrierGroups);
+        // Waits on a 32- or 64-bit value in memory: the desktop GPU can't wait on memory, and each list's work
+        // runs after what was submitted before it. Pixel shader depth order and shading rate hints.
+        table.at(73) = &Ignore<73>;
+        table.at(74) = &Ignore<74>;
+        table.at(75) = &Ignore<75>;
+        table.at(126) = &Ignore<126>;
         table.at(139) = AsSlot(&ListResetConsole);
         table.at(61) = AsSlot(&ListExecuteIndirect);
         table.at(62) = AsSlot(&ListCopyMemory);
@@ -3527,6 +3641,12 @@ Vtable MakeVtable(Kind kind) noexcept
     else if (kind == Kind::Queue)
     {
         table.at(10) = AsSlot(&QueueExecuteCommandLists);
+        table.at(35) = AsSlot(&QueueExecuteCommandListsConsole);
+        table.at(34) = AsSlot(&QueueSignalConsole);
+        // Profiler markers and events.
+        table.at(13) = &Ignore<13>;
+        table.at(14) = &Ignore<14>;
+        table.at(15) = &Ignore<15>;
         table.at(16) = AsSlot(&QueueSignal);
         table.at(18) = AsSlot(&QueueGetTimestampFrequency);
         table.at(17) = AsSlot(&QueueWait);
