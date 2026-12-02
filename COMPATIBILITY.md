@@ -512,13 +512,13 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 | Direct3D 12.x | d3d12_xs | 1 | 2 | 0 | 1 | 25.0% |
 | Direct3D 12.x | xg_xs | 2 | 0 | 0 | 2 | 50.0% |
 | Memory | xmem | 12 | 0 | 0 | 6 | 66.7% |
-| Audio | AcpHal | 0 | 0 | 0 | 10 | 0.0% |
+| Audio | AcpHal | 6 | 0 | 0 | 4 | 60.0% |
 | Audio | chad | 0 | 0 | 0 | 5 | 0.0% |
 | Audio | xapu | 0 | 0 | 0 | 5 | 0.0% |
 | Storage | XCRDAPI | 0 | 1 | 0 | 0 | 0.0% |
 | System | XFrontPanelDisplay | 0 | 0 | 0 | 1 | 0.0% |
 | Diagnostics | PIXEvt | 0 | 0 | 0 | 1 | 0.0% |
-| **Total** | | **15** | **3** | **0** | **31** | **30.6%** |
+| **Total** | | **21** | **3** | **0** | **25** | **42.9%** |
 
 ### Direct3D 12.x
 
@@ -573,20 +573,20 @@ Console titles also call APIs that exist only on the console (the GDKX side of t
 
 ### Audio
 
-<details><summary><b>AcpHal</b>: 0/10 implemented</summary>
+<details><summary><b>AcpHal</b>: 6/10 implemented</summary>
 
 | Function | Status | Seen in |
 | :--- | :--- | :--- |
-| `ApuCreateHeap` | ⬜ Missing | #104, #147, #156, #162, #166 |
+| `ApuCreateHeap` | ✅ Implemented | #104, #147, #156, #162, #166 |
 | `ApuHeapGetState` | ⬜ Missing | #104 |
-| `ApuAlloc` | ⬜ Missing | #104, #166 |
-| `ApuMapVirtualAddress` | ⬜ Missing | #104, #166 |
-| `ApuMapApuAddress` | ⬜ Missing | #104, #166 |
-| `ApuIsVirtualAddressValid` | ⬜ Missing | #104, #166 |
+| `ApuAlloc` | ✅ Implemented | #104, #166 |
+| `ApuMapVirtualAddress` | ✅ Implemented | #104, #166 |
+| `ApuMapApuAddress` | ✅ Implemented | #104, #166 |
+| `ApuIsVirtualAddressValid` | ✅ Implemented | #104, #166 |
 | `AcpHalAllocateShapeContexts` | ⬜ Missing | #166 |
 | `AcpHalCreate` | ⬜ Missing | #166 |
 | `AcpHalReleaseShapeContexts` | ⬜ Missing | #166 |
-| `ApuFree` | ⬜ Missing | #166 |
+| `ApuFree` | ✅ Implemented | #166 |
 
 </details>
 
