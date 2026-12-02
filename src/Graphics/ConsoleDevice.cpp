@@ -3914,7 +3914,14 @@ struct Presentation
     Handle Done;
 };
 
-// The title's main window: a visible top-level window of this process that isn't OpenEra's log window.
+std::atomic<uint64_t>& Presented() noexcept
+{
+    static std::atomic<uint64_t> presented{0};
+    return presented;
+}
+
+// The title's main window: a visible top-level window of this process that isn't one of OpenEra's own (its log
+// window and splash).
 HWND TitleWindow() noexcept
 {
     // NOLINTNEXTLINE(misc-const-correctness): written through the callback context.
@@ -3930,7 +3937,7 @@ HWND TitleWindow() noexcept
             std::array<wchar_t, 64> className{};
             GetClassNameW(window, className.data(), 64);
             if (process == GetCurrentProcessId() && IsWindowVisible(window) != FALSE &&
-                std::wstring_view(className.data()) != L"OpenEraLogWindow")
+                !std::wstring_view(className.data()).starts_with(L"OpenEra"))
             {
                 std::bit_cast<Search*>(context)->Found = window;
                 return FALSE;
@@ -4047,6 +4054,10 @@ HRESULT ShowFrame(ID3D12CommandQueue& queue, Presentation& present, ID3D12Resour
     std::array<ID3D12CommandList*, 1> lists = {present.List.Get()};
     queue.ExecuteCommandLists(1, lists.data());
     result = present.SwapChain->Present(1, 0);
+    if (SUCCEEDED(result))
+    {
+        Presented().fetch_add(1);
+    }
     // The copy reads the title's buffer, so it finishes before the title draws into it again.
     ++present.FenceValue;
     if (SUCCEEDED(queue.Signal(present.Fence.Get(), present.FenceValue)) &&
@@ -4221,6 +4232,11 @@ D3D12_ROOT_SIGNATURE_FLAGS& RootSignatureFlags(D3D12_VERSIONED_ROOT_SIGNATURE_DE
     return result;
 }
 } // namespace
+
+uint64_t PresentedFrames() noexcept
+{
+    return Presented().load();
+}
 
 bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* stubs)
 {
