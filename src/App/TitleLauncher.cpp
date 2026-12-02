@@ -476,9 +476,9 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
         Kernel::DeviceForFamily(executable->TargetDeviceFamily) != Kernel::DeviceType::Pc)
     {
         const std::string& version = options.OpenEraVersion;
-        splash.emplace(L"Starting the title", version.empty()
-                                                  ? std::wstring(L"OpenEra")
-                                                  : L"OpenEra " + std::wstring(version.begin(), version.end()));
+        splash.emplace(SplashStatus(config.Config->DisplayName),
+                       version.empty() ? std::wstring(L"OpenEra")
+                                       : L"OpenEra " + std::wstring(version.begin(), version.end()));
     }
     CrashReportingScope crashes(logger, session->Stubs);
     const TimerResolutionScope timer;

@@ -1,11 +1,13 @@
 // The splash's animation timeline.
 #include <optional>
+#include <string>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "App/Splash.h"
 
 using OpenEra::App::SplashFrameAt;
+using OpenEra::App::SplashStatus;
 
 TEST_CASE("The splash draws its mark in, then its words, and stays until it is dismissed", "[splash]")
 {
@@ -71,4 +73,18 @@ TEST_CASE("Time before the splash appeared counts as its start", "[splash]")
     CHECK(frame.Opacity == 0);
     CHECK(frame.Rings == 0);
     CHECK(frame.Sweep == 0);
+}
+
+TEST_CASE("The splash names the title it is starting", "[splash]")
+{
+    CHECK(SplashStatus("A Series X|S Title") == L"Starting A Series X|S Title");
+    CHECK(SplashStatus("  Spaced\n") == L"Starting Spaced");
+    CHECK(SplashStatus("Caf\xC3\xA9") == L"Starting Caf\xE9");
+    CHECK(SplashStatus("") == L"Starting the title");
+    CHECK(SplashStatus("   ") == L"Starting the title");
+    CHECK(SplashStatus("ms-resource:DisplayName") == L"Starting the title");
+    CHECK(SplashStatus("\xFF\xFE") == L"Starting the title");
+
+    const auto cut = SplashStatus(std::string(60, 'x'));
+    CHECK(cut == L"Starting " + std::wstring(39, L'x') + L"\x2026");
 }
