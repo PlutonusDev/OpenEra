@@ -25,6 +25,7 @@
 #include <wrl/client.h>
 
 #include "Core/Logger.h"
+#include "Graphics/DeviceDiagnostics.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/ShaderCache.h"
 #include "Graphics/ShaderTranslator.h"
@@ -200,6 +201,30 @@ private:
     std::vector<DescriptorRange> m_ranges;
 };
 
+// Logs why the desktop device was removed, once. A fence reads UINT64_MAX once it is.
+void ReportRemoval(ID3D12Fence& fence) noexcept
+{
+    static std::atomic<bool> reported{false};
+    if (reported.exchange(true))
+    {
+        return;
+    }
+    try
+    {
+        ComPtr<ID3D12Device> device;
+        if (SUCCEEDED(fence.GetDevice(IID_PPV_ARGS(&device))))
+        {
+            for (const auto& line : DescribeRemoval(*device.Get()))
+            {
+                Core::DefaultLogger().Error("Graphics: {}", line);
+            }
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): reporting is best effort.
+    {
+    }
+}
+
 // A fence's value in memory titles read directly (fence slot 12), kept up to date: CPU signals write it, and GPU
 // signals reach it through a thread pool wait on the desktop fence's completion event.
 struct FenceMirror
@@ -235,6 +260,10 @@ struct FenceMirror
     [[gsl::suppress("f.6")]] void Update() const noexcept
     {
         const uint64_t completed = Fence->GetCompletedValue();
+        if (completed == UINT64_MAX)
+        {
+            ReportRemoval(*Fence.Get());
+        }
         const std::atomic_ref<uint64_t> value(*Value);
         uint64_t seen = value.load();
         while (seen < completed && !value.compare_exchange_weak(seen, completed))
@@ -309,6 +338,105 @@ std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> DesktopHandle(D3D12_CPU_DESCRIPTOR_HA
         return std::nullopt;
     }
     return D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = desktop};
+}
+
+// The state a title last gave a desktop resource: when it was made, or by a barrier of its own (list slot 26).
+// Titles using the console's enhanced barriers (list slot 146) never do, and their resources stay in COMMON.
+// {5B0E9C2A-7F3D-4E61-9A84-2C6D1B7E0F35}
+constexpr GUID kTitleState = {
+    .Data1 = 0x5b0e9c2a, .Data2 = 0x7f3d, .Data3 = 0x4e61, .Data4 = {0x9a, 0x84, 0x2c, 0x6d, 0x1b, 0x7e, 0x0f, 0x35}};
+
+[[gsl::suppress("f.6")]] void RememberState(ID3D12Resource* resource, D3D12_RESOURCE_STATES state) noexcept
+{
+    if (resource != nullptr)
+    {
+        std::ignore = resource->SetPrivateData(kTitleState, sizeof(state), &state);
+    }
+}
+
+[[gsl::suppress("f.6")]] D3D12_RESOURCE_STATES RememberedState(ID3D12Resource& resource) noexcept
+{
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    UINT size = sizeof(state);
+    if (FAILED(resource.GetPrivateData(kTitleState, &size, &state)) || size != sizeof(state))
+    {
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+    return state;
+}
+
+// The resource each render target and depth view was made for, by desktop descriptor, so a clear can move it to
+// the state it needs. Overwriting a descriptor replaces its entry.
+class ViewTargets
+{
+public:
+    static ViewTargets& Instance() noexcept
+    {
+        static ViewTargets views;
+        return views;
+    }
+
+    void Set(D3D12_CPU_DESCRIPTOR_HANDLE view, ID3D12Resource* resource) noexcept
+    {
+        try
+        {
+            const std::scoped_lock lock(m_lock);
+            const auto at = std::ranges::lower_bound(m_targets, view.ptr, {}, &Target::View);
+            if (at != m_targets.end() && at->View == view.ptr)
+            {
+                at->Resource = resource;
+            }
+            else
+            {
+                m_targets.insert(at, Target{.View = view.ptr, .Resource = resource});
+            }
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): its clears go without a transition.
+        {
+        }
+    }
+
+    ComPtr<ID3D12Resource> Get(D3D12_CPU_DESCRIPTOR_HANDLE view) noexcept
+    {
+        const std::scoped_lock lock(m_lock);
+        const auto at = std::ranges::lower_bound(m_targets, view.ptr, {}, &Target::View);
+        return at != m_targets.end() && at->View == view.ptr ? at->Resource : nullptr;
+    }
+
+private:
+    struct Target
+    {
+        uint64_t View = 0;
+        ComPtr<ID3D12Resource> Resource;
+    };
+
+    std::mutex m_lock;
+    std::vector<Target> m_targets; // By view.
+};
+
+// Records `clear` on the resource behind `view`, in `needed` for it and back to its state after, unless it's in
+// a state with `needed` already. The desktop clears only what's in the state.
+template <typename Clear>
+[[gsl::suppress("f.6")]] void ClearInState(ID3D12GraphicsCommandList& list, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                           D3D12_RESOURCE_STATES needed, const Clear& clear) noexcept
+{
+    const auto target = ViewTargets::Instance().Get(view);
+    const D3D12_RESOURCE_STATES state = target ? RememberedState(*target.Get()) : needed;
+    if ((state & needed) == needed)
+    {
+        clear();
+        return;
+    }
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = target.Get();
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = state;
+    barrier.Transition.StateAfter = needed;
+    list.ResourceBarrier(1, &barrier);
+    clear();
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list.ResourceBarrier(1, &barrier);
 }
 
 // A console resource description as the desktop takes it. The desktop's flags are the low byte; console-only
@@ -979,7 +1107,8 @@ uint64_t OffsetOf(void* resource) noexcept
 }
 
 // The desktop GPU address for one the title passes. Titles only get addresses in unified memory, or
-// exposed for desktop resources by resource::GetGPUVirtualAddress, so any other is recorded and passed on.
+// exposed for desktop resources by resource::GetGPUVirtualAddress. Any other is recorded and becomes 0: the
+// desktop GPU can't reach it, and a null view reads zeros where an unknown address may fault.
 D3D12_GPU_VIRTUAL_ADDRESS DesktopAddress(D3D12_GPU_VIRTUAL_ADDRESS address) noexcept
 {
     if (address == 0)
@@ -990,8 +1119,8 @@ D3D12_GPU_VIRTUAL_ADDRESS DesktopAddress(D3D12_GPU_VIRTUAL_ADDRESS address) noex
     {
         return *desktop;
     }
-    Record("list GPU address", "outside GPU-visible memory; passed on unchanged");
-    return address;
+    Record("list GPU address", "outside GPU-visible memory; made null");
+    return 0;
 }
 
 // device slot 73: the console's CreateCommandList. Observed at the known call (after the
@@ -1235,6 +1364,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource(const StandIn* self, con
     if (SUCCEEDED(created) && resource != nullptr && *resource != nullptr)
     {
         static_cast<StandIn*>(*resource)->Display = (flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0;
+        RememberState(Unwrap<ID3D12Resource>(*resource), desktopState);
     }
     if (desc != nullptr)
     {
@@ -1297,6 +1427,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResourceX(const StandIn* self, D3D12
         auto* const standIn = static_cast<StandIn*>(*resource);
         standIn->TitleAddress.store(address);
         standIn->Offset = offset;
+        RememberState(Unwrap<ID3D12Resource>(*resource), state);
         if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         {
             Record("device::CreatePlacedResourceX texture", "GPU-only; the CPU's writes to its memory aren't seen");
@@ -1428,6 +1559,7 @@ DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RE
     if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
         device->CreateRenderTargetView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
+        ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource));
     }
 }
 
@@ -2040,6 +2172,7 @@ DeviceCreateDepthStencilView(const StandIn* self, void* resource, const D3D12_DE
     if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
         device->CreateDepthStencilView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
+        ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource));
     }
 }
 
@@ -2212,6 +2345,10 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResource(const StandIn* self, void* 
             }
             return result;
         });
+    if (SUCCEEDED(placed) && resource != nullptr && *resource != nullptr)
+    {
+        RememberState(Unwrap<ID3D12Resource>(*resource), state);
+    }
     if (desc != nullptr)
     {
         KeepConsoleDesc(placed, resource, *desc);
@@ -2658,6 +2795,10 @@ ListSetComputeRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DES
                            [](D3D12_VERTEX_BUFFER_VIEW view) noexcept
                            {
                                view.BufferLocation = DesktopAddress(view.BufferLocation);
+                               if (view.BufferLocation == 0)
+                               {
+                                   view.SizeInBytes = 0;
+                               }
                                return view;
                            });
     list->IASetVertexBuffers(start, used, desktop.data());
@@ -2674,7 +2815,8 @@ ListSetComputeRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DES
     const auto desktop = DesktopHandle(view, "list::ClearDepthStencilView");
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self); list != nullptr && desktop)
     {
-        list->ClearDepthStencilView(*desktop, flags, depth, stencil, count, rects);
+        ClearInState(*list, *desktop, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                     [&]() noexcept { list->ClearDepthStencilView(*desktop, flags, depth, stencil, count, rects); });
     }
 }
 
@@ -3239,6 +3381,7 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
                 barrier.Transition.pResource = Unwrap<ID3D12Resource>(original);
                 barrier.Transition.StateBefore = DesktopState(barrier.Transition.StateBefore);
                 barrier.Transition.StateAfter = DesktopState(barrier.Transition.StateAfter);
+                RememberState(barrier.Transition.pResource, barrier.Transition.StateAfter);
                 if (IsStandIn(original) && static_cast<const StandIn*>(original)->Display &&
                     barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_COMMON)
                 {
@@ -3368,7 +3511,8 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
     const auto desktop = DesktopHandle(target, "list::ClearRenderTargetView");
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self); list != nullptr && color != nullptr && desktop)
     {
-        list->ClearRenderTargetView(*desktop, color, count, rects);
+        ClearInState(*list, *desktop, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                     [&]() noexcept { list->ClearRenderTargetView(*desktop, color, count, rects); });
     }
 }
 
@@ -3395,10 +3539,31 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListIASetPrimitiveTopology(const StandIn* self,
                                                                            D3D12_PRIMITIVE_TOPOLOGY topology) noexcept
 {
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    if (list == nullptr)
     {
-        list->IASetPrimitiveTopology(topology);
+        return;
     }
+    // The desktop's: lists and strips (1-5), with adjacency (10-13), and patch lists (33-64). Titles also use
+    // console-only ones (17 observed), which hang the desktop GPU even with nothing drawn.
+    const auto value = static_cast<int>(topology);
+    const bool desktop =
+        (value >= D3D_PRIMITIVE_TOPOLOGY_POINTLIST && value <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ||
+        (value >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && value <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ) ||
+        (value >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+         value <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST);
+    if (!desktop)
+    {
+        try
+        {
+            Record(std::format("list::IASetPrimitiveTopology {}", value), "console-only; a triangle list instead");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+        topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    }
+    list->IASetPrimitiveTopology(topology);
 }
 
 // list slot 12: DrawInstanced (desktop slot). Observed as (3, 1, 0, 0).
@@ -3945,11 +4110,13 @@ ComPtr<ID3D12Device> CreateDesktopDevice() noexcept
         {
         }
     }
+    EnableDiagnostics();
     ComPtr<ID3D12Device> device;
     if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))))
     {
         return nullptr;
     }
+    WatchMessages(*device.Get());
     return device;
 }
 
