@@ -17,6 +17,7 @@
 
 #include "Core/Logger.h"
 #include "Graphics/AdapterSelection.h"
+#include "Graphics/DeviceDiagnostics.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/GraphicsShims.h"
 #include "Graphics/UnifiedMemory.h"
@@ -1166,6 +1167,16 @@ TEST_CASE("Console samplers, page pools, fence addresses and resource descriptio
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
 
+TEST_CASE("A device that isn't removed has no removal to describe", "[graphics][d3d12]")
+{
+    ComPtr<ID3D12Device> device;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    CHECK(DescribeRemoval(*device.Get()).empty());
+}
+
 TEST_CASE("Console executions run lists and land their writes to title memory", "[graphics][console]")
 {
     OpenEra::Core::Logger log;
@@ -1202,6 +1213,14 @@ TEST_CASE("Console executions run lists and land their writes to title memory", 
     // list 146: barrier groups; 101: driver hints answer 0.
     FromShimProc<void STDMETHODCALLTYPE(void*, UINT, const void*)>(slot(list, 146))(list, 1, nullptr);
     CHECK(FromShimProc<uint64_t STDMETHODCALLTYPE(void*, uint64_t, uint64_t)>(slot(list, 101))(list, 1, 2) == 0);
+    // list 20: a console-only topology is recorded and becomes a triangle list; a desktop one isn't recorded.
+    using SetTopology = void STDMETHODCALLTYPE(void*, D3D12_PRIMITIVE_TOPOLOGY);
+    constexpr auto kConsoleTopology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(17);
+    FromShimProc<SetTopology>(slot(list, 20))(list, kConsoleTopology);
+    FromShimProc<SetTopology>(slot(list, 20))(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    constexpr auto kImport = OpenEra::Kernel::StubKind::Win32Import;
+    CHECK(stubs.GetHitCount(kImport, "d3d12_xs.dll", "list::IASetPrimitiveTopology 17") == 1);
+    CHECK(stubs.GetHitCount(kImport, "d3d12_xs.dll", "list::IASetPrimitiveTopology 5") == 0);
     REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*)>(slot(list, 9))(list) == S_OK);
     CHECK(marker == 7);
 
