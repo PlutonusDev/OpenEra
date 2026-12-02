@@ -2,11 +2,14 @@
 // CPU and GPU share, on the software adapter so it runs anywhere.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <thread>
 #include <tuple>
+#include <vector>
 
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
@@ -610,6 +613,55 @@ TEST_CASE("Blocks larger than one heap are made of parts the CPU sees as one ran
     REQUIRE(VirtualQuery(block, &info, sizeof(info)) == sizeof(info));
     CHECK(info.State == MEM_FREE);
     CHECK(info.RegionSize >= kSize);
+}
+
+TEST_CASE("Unified memory is allocated and freed from many threads at once", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    // Heaps are made and reused memory is cleared without the lock: every block still comes back zeroed and
+    // the GPU still sees it.
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 40;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < kThreads; ++thread)
+    {
+        threads.emplace_back(
+            [&memory, &failures, thread]
+            {
+                for (int round = 0; round < kRounds; ++round)
+                {
+                    // Mostly blocks that share arenas, with one that needs a heap of its own now and then.
+                    const uint64_t size = (round % 13 == 0) ? (20 * k64K * 16) : ((1 + ((thread + round) % 7)) * k64K);
+                    const bool video = (round % 2) == 0;
+                    auto* const block = static_cast<uint8_t*>(memory.Allocate(nullptr, size, k64K, 0, video));
+                    if (block == nullptr)
+                    {
+                        ++failures;
+                        continue;
+                    }
+                    const std::span bytes(block, size);
+                    const bool zeroed = std::ranges::all_of(bytes, [](uint8_t value) { return value == 0; });
+                    const bool visible = memory.Translate(std::bit_cast<uint64_t>(block) + size - 1).has_value();
+                    std::ranges::fill(bytes, static_cast<uint8_t>(thread + 1));
+                    int result = FALSE;
+                    const bool freed = memory.Free(block, 0, MEM_RELEASE, result) && result == TRUE;
+                    failures += zeroed && visible && freed ? 0 : 1;
+                }
+            });
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+    CHECK(failures.load() == 0);
+    CHECK(memory.Stats().Allocations == 0);
 }
 
 namespace

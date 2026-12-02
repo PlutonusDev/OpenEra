@@ -140,22 +140,27 @@ private:
     };
 
     ID3D12Device* DeviceLocked();
-    void* AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
+    // These two may let `lock` go while a new heap is made. `reused` is how much of the block to clear.
+    void* AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit,
+                        std::unique_lock<std::mutex>& lock, uint64_t& reused);
+    void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool, std::unique_lock<std::mutex>& lock,
+                         uint64_t& reused);
     void* AllocateSpanning(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
-    void* AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool);
     struct PagesFreer
     {
         void operator()(void* pages) const noexcept;
     };
     using UniquePages = std::unique_ptr<void, PagesFreer>;
-    Arena* NewPageArena(UniquePages pages, uint64_t size, bool dedicated);
-    Arena* NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated);
-    bool OpenPages(Arena& arena);
+    Arena* NewPageArena(UniquePages pages, uint64_t size, bool dedicated, std::unique_lock<std::mutex>* lock);
+    [[nodiscard]] std::unique_ptr<Arena> MakeMappedArena(ID3D12Device& device, uint64_t size, MemoryPool pool,
+                                                         bool dedicated, bool& refused) const;
+    bool OpenPages(Arena& arena, ID3D12Device& desktop);
     Arena* ArenaAt(uint64_t view) const noexcept;
-    bool Back(Arena& arena, D3D12_RESOURCE_FLAGS flags);
+    bool Back(Arena& arena, ID3D12Device& device, D3D12_RESOURCE_FLAGS flags);
     bool MapBlock(const Block& block);
     void UnmapBlock(const Block& block);
-    static void ZeroReused(Arena& arena, uint64_t offset, uint64_t size, void* cpu) noexcept;
+    static uint64_t ZeroReused(Arena& arena, uint64_t offset, uint64_t size) noexcept;
+    void NoteGrowthLocked();
     void Release(Block block);
     void DestroyArena(Arena& arena);
     [[nodiscard]] bool VideoFits(uint64_t size) const;
@@ -176,7 +181,10 @@ private:
     std::atomic<DeviceFactory> m_factory{nullptr};
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;
     Microsoft::WRL::ComPtr<IDXGIAdapter3> m_adapter;
-    uint64_t m_maxBuffer = uint64_t{1} << 36;
+    // Read by heaps made without the lock.
+    std::atomic<uint64_t> m_maxBuffer{uint64_t{1} << 36};
+    // The held bytes last logged, in GiB.
+    uint64_t m_loggedGiB = 0;
     bool m_configured = false;
     bool m_videoPool = false;
     // The process's own pages can be opened as heaps here, and CPU-cached heaps can be made.
