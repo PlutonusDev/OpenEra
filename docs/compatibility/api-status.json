@@ -344,7 +344,7 @@
         {
           "name": "GameInput",
           "functions": {
-            "GameInputCreate": "missing",
+            "GameInputCreate": "implemented",
             "IGameInput::GetCurrentReading": "missing",
             "IGameInput::GetNextReading": "missing",
             "IGameInput::GetPreviousReading": "missing",

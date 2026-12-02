@@ -45,6 +45,13 @@ std::vector<Core::SettingDefinition> LauncherSettings()
          .Default = std::string("auto"),
          .Description = "GPU for the title: auto (the NVIDIA or AMD GPU), nvidia, amd, intel or an adapter index.",
          .Choices = {}},
+        {.Key = std::string(Setting::kShaders),
+         .Type = SettingType::String,
+         .Default = std::string("runtime"),
+         .Description = "When the title's console shaders are translated: runtime (use the translated-shader cache, "
+                        "and translate what it lacks as pipelines are made), cache (only what `openera bake` or "
+                        "earlier runs translated) or off.",
+         .Choices = {"runtime", "cache", "off"}},
         {.Key = std::string(Setting::kOverlay),
          .Type = SettingType::String,
          .Default = std::string(),
@@ -87,5 +94,10 @@ std::filesystem::path TitleDataDirectory(std::string_view identity)
         name = "Title";
     }
     return DataDirectory() / "Titles" / name;
+}
+
+std::filesystem::path ShaderCacheDirectory(std::string_view identity)
+{
+    return TitleDataDirectory(identity) / "Shaders";
 }
 } // namespace OpenEra::App

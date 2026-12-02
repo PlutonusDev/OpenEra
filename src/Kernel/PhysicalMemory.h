@@ -48,6 +48,9 @@ public:
     // Address space pages can be mapped into, `entryBytes` (64 KiB or 2 MiB) per page-array entry,
     // aligned to it and ending below `limit` if not 0. Null with the last error set if it can't be made.
     [[nodiscard]] void* Reserve(uint64_t size, uint64_t entryBytes, bool readOnly, uint64_t limit);
+    // Makes the title's own placeholder at `address` (`size` bytes, all of it) such a reservation, in place
+    // of replacing it with one. Null with the last error set if it isn't a placeholder of that size.
+    [[nodiscard]] void* Adopt(void* address, uint64_t size, uint64_t entryBytes, bool readOnly);
     // Whether `address` is in a reservation.
     [[nodiscard]] bool Owns(const void* address) const;
     // Maps `count` entries from `address`: entry i gets the page run starting at pages[i] (an entry of
@@ -71,6 +74,8 @@ private:
     bool MapEntry(Region& region, uint64_t entry, uint64_t page);
     static void UnmapEntry(Region& region, uint64_t entry) noexcept;
     Region* RegionOf(uint64_t address) const;
+    // The reservation at `address`, taking in a placeholder the title made and split itself.
+    Region* RegionOrPlaceholder(uint64_t address);
 
     mutable std::mutex m_mutex;
     std::map<uint64_t, std::unique_ptr<Section>> m_sections; // By first page number.

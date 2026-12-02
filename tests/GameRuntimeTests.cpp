@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include <Unknwn.h>
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
 
@@ -243,6 +244,26 @@ TEST_CASE("Terminating a queue cancels what's queued, then reports", "[gdk][task
         REQUIRE(TaskQueueTerminate(other.Get(), false, &done, finished) == kOk);
         CHECK(Eventually([&] { return done == 1; }));
     }
+}
+
+// #131: a manual queue's callbacks reach the title only through its own dispatch calls, which return false
+// once terminated, so termination without waiting is finished before it returns.
+TEST_CASE("Terminating a manual queue without waiting cancels and reports before returning", "[gdk][taskqueue]")
+{
+    const Queue queue(Mode::Manual, Mode::Manual);
+    Log log;
+    Tagged work{.Target = &log, .Name = "work"};
+    Tagged completion{.Target = &log, .Name = "completion"};
+    Tagged delayed{.Target = &log, .Name = "delayed"};
+    REQUIRE(TaskQueueSubmitCallback(queue.Get(), Port::Completion, &completion, &Record) == kOk);
+    REQUIRE(TaskQueueSubmitCallback(queue.Get(), Port::Work, &work, &Record) == kOk);
+    REQUIRE(TaskQueueSubmitDelayedCallback(queue.Get(), Port::Work, 50, &delayed, &Record) == kOk);
+    const auto terminated = [](void* context) { static_cast<Log*>(context)->Add("terminated"); };
+
+    REQUIRE(TaskQueueTerminate(queue.Get(), false, &log, terminated) == kOk);
+    CHECK(log.Events ==
+          std::vector<std::string>{"delayed canceled", "work canceled", "completion canceled", "terminated"});
+    CHECK_FALSE(TaskQueueDispatch(queue.Get(), Port::Completion, 0));
 }
 
 TEST_CASE("Monitors see each submission", "[gdk][taskqueue]")
@@ -703,4 +724,150 @@ TEST_CASE("Mapped runtime interface slots reach OpenEra's implementations", "[gd
     CHECK(std::string(locale.data()).size() >= 2);
     CHECK(method.operator()<int32_t(void*, size_t, char*)>(package, 11)(package, 1, locale.data()) ==
           std::bit_cast<int32_t>(0x8007'007AU));
+}
+
+TEST_CASE("GameInputCreate gives the host's GameInput, by name and by the console's ordinal", "[gdk][gameinput]")
+{
+    ShimRegistry shims;
+    REQUIRE(RegisterGameRuntimeShims(shims));
+    const auto byName = shims.Resolve("GameInput.dll", "GameInputCreate");
+    const auto byOrdinal = shims.Resolve("gameinput", uint16_t{1});
+    REQUIRE(byName.has_value());
+    REQUIRE(byOrdinal.has_value());
+    CHECK(byName->Export->Proc == byOrdinal->Export->Proc);
+
+    using Create = HRESULT WINAPI(IUnknown**);
+    auto* const create = FromShimProc<Create>(byName->Export->Proc);
+    CHECK(create(nullptr) == E_POINTER);
+    IUnknown* gameInput = nullptr;
+    const HRESULT result = create(&gameInput);
+    if (LoadLibraryExW(L"GameInput.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) == nullptr)
+    {
+        CHECK(result == E_NOTIMPL);
+        CHECK(gameInput == nullptr);
+        return;
+    }
+    REQUIRE(SUCCEEDED(result));
+    REQUIRE(gameInput != nullptr);
+    gameInput->Release();
+}
+
+TEST_CASE("The DirectStorage factory opens files and makes queues", "[gdk][storage]")
+{
+    ShimRegistry shims;
+    REQUIRE(RegisterGameRuntimeShims(shims));
+    const auto resolved = shims.Resolve("XCRDAPI.dll", "DStorageGetFactory");
+    REQUIRE(resolved.has_value());
+    using GetFactory = HRESULT WINAPI(const GUID*, void**);
+    auto* const getFactory = FromShimProc<GetFactory>(resolved->Export->Proc);
+    // The interface a retail title asks for.
+    constexpr GUID kFactoryX{.Data1 = 0x62959D11,
+                             .Data2 = 0xD45F,
+                             .Data3 = 0x4884,
+                             .Data4 = {0xA0, 0xA3, 0xF7, 0x86, 0x2E, 0xA2, 0x43, 0xAE}};
+    void* factory = nullptr;
+    REQUIRE(getFactory(&kFactoryX, &factory) == S_OK);
+    REQUIRE(factory != nullptr);
+
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    using SetStaging = HRESULT STDMETHODCALLTYPE(void*, uint32_t);
+    CHECK(FromShimProc<SetStaging>(slot(factory, 8))(factory, 0x200'0000) == S_OK);
+
+    using OpenFile = HRESULT STDMETHODCALLTYPE(void*, const wchar_t*, const GUID*, void**);
+    std::array<wchar_t, MAX_PATH> self{};
+    REQUIRE(GetModuleFileNameW(nullptr, self.data(), MAX_PATH) != 0);
+    void* file = nullptr;
+    CHECK(FromShimProc<OpenFile>(slot(factory, 4))(factory, self.data(), &kFactoryX, &file) == S_OK);
+    CHECK(file != nullptr);
+    void* missing = nullptr;
+    CHECK(FAILED(FromShimProc<OpenFile>(slot(factory, 4))(factory, L"Z:\\no\\such\\file.rpf", &kFactoryX, &missing)));
+    CHECK(missing == nullptr);
+
+    using CreateQueue = HRESULT STDMETHODCALLTYPE(void*, const void*, const GUID*, void**);
+    const std::array<uint64_t, 4> description{0, 0x3F, 0, 1};
+    void* queue = nullptr;
+    CHECK(FromShimProc<CreateQueue>(slot(factory, 10))(factory, description.data(), &kFactoryX, &queue) == S_OK);
+    REQUIRE(queue != nullptr);
+
+    // factory 5: a status array; the queue's requests complete in order, and the status entry after them.
+    using CreateStatusArray = HRESULT STDMETHODCALLTYPE(void*, uint32_t, const char*, const GUID*, void**);
+    void* statuses = nullptr;
+    REQUIRE(FromShimProc<CreateStatusArray>(slot(factory, 5))(factory, 2, "test", &kFactoryX, &statuses) == S_OK);
+    REQUIRE(statuses != nullptr);
+    struct Request
+    {
+        uint64_t Options;
+        void* Destination;
+        uint64_t PageOffset;
+        uint32_t DestinationSize;
+        const void* Source;
+        uint64_t Offset;
+        uint32_t SourceSize;
+        uint32_t IntermediateSize;
+        uint64_t Tag;
+        const char* Name;
+    };
+    static_assert(sizeof(Request) == 0x48);
+    constexpr uint64_t kZlib = 1;
+    constexpr uint64_t kMemorySource = uint64_t{1} << 22;
+    // "hello", zlib-compressed, from memory.
+    const std::array<uint8_t, 13> hello{0x78, 0x9C, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x06, 0x2C, 0x02, 0x15};
+    std::array<char, 8> inflated{};
+    const Request zlib{.Options = kZlib | kMemorySource,
+                       .Destination = inflated.data(),
+                       .PageOffset = 0,
+                       .DestinationSize = static_cast<uint32_t>(inflated.size()),
+                       .Source = hello.data(),
+                       .Offset = 0,
+                       .SourceSize = static_cast<uint32_t>(hello.size()),
+                       .IntermediateSize = 0,
+                       .Tag = 0,
+                       .Name = nullptr};
+    // The first two bytes of this executable, from the file opened above.
+    std::array<char, 2> header{};
+    const Request read{.Options = 0,
+                       .Destination = header.data(),
+                       .PageOffset = 0,
+                       .DestinationSize = static_cast<uint32_t>(header.size()),
+                       .Source = file,
+                       .Offset = 0,
+                       .SourceSize = static_cast<uint32_t>(header.size()),
+                       .IntermediateSize = 0,
+                       .Tag = 0,
+                       .Name = nullptr};
+    using EnqueueRequest = void STDMETHODCALLTYPE(void*, const Request*);
+    using EnqueueStatus = void STDMETHODCALLTYPE(void*, void*, uint32_t);
+    using Submit = void STDMETHODCALLTYPE(void*);
+    using IsComplete = bool STDMETHODCALLTYPE(void*, uint32_t);
+    using StatusResult = HRESULT STDMETHODCALLTYPE(void*, uint32_t);
+    FromShimProc<EnqueueRequest>(slot(queue, 3))(queue, &zlib);
+    FromShimProc<EnqueueRequest>(slot(queue, 3))(queue, &read);
+    FromShimProc<EnqueueStatus>(slot(queue, 4))(queue, statuses, 0);
+    CHECK_FALSE(FromShimProc<IsComplete>(slot(statuses, 3))(statuses, 0)); // Not submitted yet.
+    FromShimProc<Submit>(slot(queue, 6))(queue);
+    for (int wait = 0; wait < 2000 && !FromShimProc<IsComplete>(slot(statuses, 3))(statuses, 0); ++wait)
+    {
+        Sleep(1);
+    }
+    REQUIRE(FromShimProc<IsComplete>(slot(statuses, 3))(statuses, 0));
+    CHECK(FromShimProc<StatusResult>(slot(statuses, 4))(statuses, 0) == S_OK);
+    CHECK(std::string_view(inflated.data(), 5) == "hello");
+    CHECK(std::string_view(header.data(), header.size()) == "MZ");
+
+    // A request with options not handled yet fails its status entry.
+    constexpr uint64_t kBcPack = uint64_t{7} << 1;
+    Request packed = zlib;
+    packed.Options = kBcPack | kMemorySource;
+    FromShimProc<EnqueueRequest>(slot(queue, 3))(queue, &packed);
+    FromShimProc<EnqueueStatus>(slot(queue, 4))(queue, statuses, 1);
+    FromShimProc<Submit>(slot(queue, 6))(queue);
+    for (int wait = 0; wait < 2000 && !FromShimProc<IsComplete>(slot(statuses, 3))(statuses, 1); ++wait)
+    {
+        Sleep(1);
+    }
+    CHECK(FromShimProc<StatusResult>(slot(statuses, 4))(statuses, 1) == E_NOTIMPL);
+    FromShimProc<Submit>(slot(queue, 8))(queue); // Close.
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }

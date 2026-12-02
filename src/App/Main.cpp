@@ -1,6 +1,7 @@
 // openera: command-line launcher for unpacked title folders.
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include "Core/Config.h"
 #include "Core/Logger.h"
 #include "Graphics/AdapterSelection.h"
+#include "Graphics/ShaderCache.h"
 #include "Loader/GameConfig.h"
 #include "Loader/ImageInitializer.h"
 
@@ -81,6 +83,8 @@ constexpr std::string_view kUsage = R"(Usage:
   openera run <title folder> [options] [-- <title arguments>]
                                          Load and start a title
   openera info <title folder>            Show what MicrosoftGame.config describes
+  openera bake <title folder> [--scan] [--jobs <n>]
+                                         Translate the title's console shaders ahead of time
   openera config [<title folder>]        List every setting, its value and where it came from
   openera --version                      Show the version
 
@@ -95,10 +99,16 @@ Options:
   --exe <Id>            Executable to start (title.executable)
   --no-start            Load and link only
   --gpu <choice>        auto, nvidia, amd, intel or an adapter index (graphics.gpu)
+  --shaders <mode>      runtime, cache or off: when console shaders are translated (graphics.shaders)
   --log-level <level>   trace, info, warn or error (log.level)
   --log-file <path>     Also write the log to a file (log.file)
   --log-window          Also show the log in a window (log.window)
   --                    Pass the rest of the command line to the title
+
+Baking translates the console shaders runs of the title have met, and with --scan any
+stored uncompressed in its files, into %LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders.
+Runs then use them; shaders still untranslated are skipped. --jobs sets how many threads
+translate (default: one per processor).
 )";
 
 struct CommandLine
@@ -109,6 +119,8 @@ struct CommandLine
     std::vector<std::string> Overrides;       // key=value, in command-line order.
     std::vector<std::wstring> TitleArguments; // After --, for the title's own command line.
     bool Start = true;
+    bool Scan = false; // bake: also look through the title's files.
+    unsigned Jobs = 0; // bake: translating threads (0: one per processor).
 };
 
 std::string Narrow(const std::wstring& text)
@@ -137,7 +149,7 @@ std::optional<CommandLine> ParseCommandLine(const std::vector<std::wstring>& arg
     }
     CommandLine line;
     line.Command = Narrow(arguments.at(0));
-    if (line.Command != "run" && line.Command != "info" && line.Command != "config")
+    if (line.Command != "run" && line.Command != "info" && line.Command != "config" && line.Command != "bake")
     {
         return std::nullopt;
     }
@@ -180,6 +192,23 @@ std::optional<CommandLine> ParseCommandLine(const std::vector<std::wstring>& arg
         else if (option == "--gpu" && hasValue)
         {
             line.Overrides.push_back(Assign(Setting::kGpu, Narrow(arguments.at(++index))));
+        }
+        else if (option == "--shaders" && hasValue)
+        {
+            line.Overrides.push_back(Assign(Setting::kShaders, Narrow(arguments.at(++index))));
+        }
+        else if (option == "--scan" && line.Command == "bake")
+        {
+            line.Scan = true;
+        }
+        else if (option == "--jobs" && hasValue && line.Command == "bake")
+        {
+            const std::string jobs = Narrow(arguments.at(++index));
+            const auto [end, error] = std::from_chars(jobs.data(), std::next(jobs.data(), std::ssize(jobs)), line.Jobs);
+            if (error != std::errc{} || end != std::next(jobs.data(), std::ssize(jobs)))
+            {
+                return std::nullopt;
+            }
         }
         else if (option == "--log-file" && hasValue)
         {
@@ -352,6 +381,60 @@ struct RunOutcome
     bool LeftRunning = false; // Title threads still running: end without tearing down.
 };
 
+// Where translated shaders are kept, and when they're used (graphics.shaders).
+void ConfigureShaders(const Config& config, const std::optional<std::string>& identity, Logger& logger)
+{
+    const auto& text = config.GetString(Setting::kShaders);
+    auto mode = OpenEra::Graphics::ParseShaderMode(text);
+    if (!mode)
+    {
+        logger.Warn("Settings: {} \"{}\" isn't runtime, cache or off; using runtime", Setting::kShaders, text);
+        mode = OpenEra::Graphics::ShaderMode::Runtime;
+    }
+    if (!identity)
+    {
+        return;
+    }
+    const auto directory = OpenEra::App::ShaderCacheDirectory(*identity);
+    OpenEra::Graphics::ConfigureShaderCache(directory, *mode);
+    logger.Info("Shaders: {}, translated shaders in {}", mode == OpenEra::Graphics::ShaderMode::Off ? "off" : text,
+                directory.string());
+}
+
+// openera bake: translates the console shaders the cache has met (and with --scan, those in the title's files).
+int Bake(const CommandLine& line, const std::optional<std::string>& identity, Logger& logger)
+{
+    if (!line.Folder)
+    {
+        return kExitUsage;
+    }
+    const std::filesystem::path& folder = *line.Folder;
+    if (!identity)
+    {
+        logger.Error("Bake: {} has no readable MicrosoftGame.config", folder.string());
+        return kExitConfig;
+    }
+    const OpenEra::Graphics::ShaderCache cache(OpenEra::App::ShaderCacheDirectory(*identity));
+    if (line.Scan)
+    {
+        logger.Info("Bake: looking for console shaders in {}", folder.string());
+        logger.Info("Bake: found {} stored uncompressed", OpenEra::Graphics::ScanForNativeShaders(cache, folder));
+    }
+    const auto result = OpenEra::Graphics::BakeShaders(cache, line.Jobs);
+    logger.Info("Bake: {} console shaders in {}: {} translated now, {} already, {} not translated, {} unreadable",
+                result.Shaders, cache.Directory().string(), result.Translated, result.AlreadyCached,
+                result.Untranslated, result.Unreadable);
+    for (const auto& [reason, count] : result.Reasons)
+    {
+        logger.Info("Bake: {} not translated: {}", count, reason);
+    }
+    if (result.Shaders == 0)
+    {
+        logger.Info("Bake: no console shaders yet. Run the title once (or bake with --scan) to collect them.");
+    }
+    return kExitSuccess;
+}
+
 RunOutcome Run(const CommandLine& line, const Config& config, const std::filesystem::path& reportFolder, Logger& logger)
 {
     OpenEra::App::LaunchOptions options;
@@ -464,9 +547,20 @@ int wmain(int argc, wchar_t** argv)
             logger.Warn("Settings: {}", ToString(issue));
         }
 
-        const RunOutcome outcome = line->Command == "info"
-                                       ? RunOutcome{.ExitCode = ShowInfo(*line->Folder, logger), .LeftRunning = false}
-                                       : Run(*line, config, reportFolder, logger);
+        RunOutcome outcome;
+        if (line->Command == "info")
+        {
+            outcome.ExitCode = ShowInfo(*line->Folder, logger);
+        }
+        else if (line->Command == "bake")
+        {
+            outcome.ExitCode = Bake(*line, loaded.Identity, logger);
+        }
+        else
+        {
+            ConfigureShaders(config, loaded.Identity, logger);
+            outcome = Run(*line, config, reportFolder, logger);
+        }
         const int exitCode = outcome.ExitCode;
         if (outcome.LeftRunning)
         {

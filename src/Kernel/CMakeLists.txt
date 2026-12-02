@@ -1,4 +1,6 @@
 add_library(OpenEraKernel STATIC
+    CpuEmulation.h
+    CpuEmulation.cpp
     ShimGuard.h
     ShimGuard.cpp
     ShimModule.h
@@ -31,6 +33,10 @@ add_library(OpenEraKernel STATIC
     Async.cpp
     GameRuntimeShims.h
     GameRuntimeShims.cpp
+    GameInputShims.h
+    GameInputShims.cpp
+    StorageShims.h
+    StorageShims.cpp
     Recording.h
     Recording.cpp
     RuntimeInterfaces.h

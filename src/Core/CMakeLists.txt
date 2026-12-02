@@ -10,6 +10,8 @@ add_library(OpenEraCore STATIC
     Config.h
     Config.cpp
     DebuggerSink.cpp
+    Inflate.h
+    Inflate.cpp
     RangeAllocator.h
     RangeAllocator.cpp)
 add_library(OpenEra::Core ALIAS OpenEraCore)

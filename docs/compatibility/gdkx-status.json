@@ -26,7 +26,7 @@
             "D3D12CreateRootSignatureDeserializer": "missing"
           },
           "sources": {
-            "D3D12XboxCreateDevice": ["#104", "#147", "#156", "#162"],
+            "D3D12XboxCreateDevice": ["#104", "#147", "#156", "#162", "#166"],
             "D3D12ConfigureVirtualMemoryX": ["#166"],
             "D3D12SerializeVersionedRootSignature": ["#166"],
             "D3D12CreateRootSignatureDeserializer": ["#172"]
@@ -37,8 +37,8 @@
           "functions": {
             "XGComputeOptimalSwizzleMode": "missing",
             "XGCreateTexture2DComputer": "missing",
-            "XGCreateTextureComputer": "missing",
-            "XGSuggestSwizzleMode": "missing"
+            "XGCreateTextureComputer": "implemented",
+            "XGSuggestSwizzleMode": "implemented"
           },
           "sources": {
             "XGComputeOptimalSwizzleMode": ["#147", "#156", "#162"],
@@ -55,7 +55,7 @@
         {
           "name": "xmem",
           "functions": {
-            "XMemAlloc": "missing",
+            "XMemAlloc": "implemented",
             "XMemMakeTag": "missing",
             "XMemVirtualAlloc": "implemented",
             "XMemGetPhysicalMemoryLayout": "missing",
@@ -68,10 +68,10 @@
             "XMemGetWriteWatch": "implemented",
             "XMemResetWriteWatch": "implemented",
             "XMemVirtualQuery": "missing",
-            "XMemAllocDefault": "missing",
-            "XMemFree": "missing",
-            "XMemFreeDefault": "missing",
-            "XMemIsToolsMemAvailable": "missing",
+            "XMemAllocDefault": "implemented",
+            "XMemFree": "implemented",
+            "XMemFreeDefault": "implemented",
+            "XMemIsToolsMemAvailable": "implemented",
             "XMemTransferMemory": "missing"
           },
           "sources": {
@@ -79,7 +79,7 @@
             "XMemMakeTag": ["#104", "#147", "#156", "#162"],
             "XMemVirtualAlloc": ["#104", "#147", "#156", "#166"],
             "XMemGetPhysicalMemoryLayout": ["#104", "#147", "#156", "#162"],
-            "XMemAllocatePhysicalPages": ["#104", "#147", "#156"],
+            "XMemAllocatePhysicalPages": ["#104", "#147", "#156", "#166"],
             "XMemGetWorkingSetStatistics": ["#104", "#147", "#156", "#162", "#166"],
             "XMemCreateWin32Heap": ["#104", "#147", "#156", "#162"],
             "XMemFreePhysicalPages": ["#156"],
@@ -169,7 +169,7 @@
         {
           "name": "XCRDAPI",
           "functions": {
-            "DStorageGetFactory": "missing"
+            "DStorageGetFactory": "partial"
           },
           "sources": {
             "DStorageGetFactory": ["#104", "#147", "#156", "#162", "#166"]

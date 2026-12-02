@@ -10,6 +10,7 @@
 
 #include "Graphics/ConsoleDevice.h"
 #include "Graphics/DxgiFactory.h"
+#include "Graphics/TextureComputer.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
 #include "Kernel/ShimGuard.h"
@@ -112,7 +113,11 @@ bool RegisterGraphicsShims(Kernel::ShimRegistry& shims, Kernel::StubRegistry* st
     console.AddAlias("d3d12_x.dll");
     const bool consoleExported = AddConsoleDeviceExports(console, stubs);
 
-    return dxgiExported && d3d12Exported && consoleExported && shims.Register(std::move(dxgi)) &&
-           shims.Register(std::move(d3d12)) && shims.Register(std::move(console));
+    Kernel::ShimModule textures("xg_xs.dll", Kernel::StubKind::Win32Import);
+    const bool texturesExported = AddTextureComputerExports(textures);
+
+    return dxgiExported && d3d12Exported && consoleExported && texturesExported && shims.Register(std::move(dxgi)) &&
+           shims.Register(std::move(d3d12)) && shims.Register(std::move(console)) &&
+           shims.Register(std::move(textures));
 }
 } // namespace OpenEra::Graphics

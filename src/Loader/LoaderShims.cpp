@@ -81,6 +81,21 @@ HMODULE HandleByName(const char* name)
     return std::bit_cast<HMODULE>(handle);
 }
 
+// An export of the title's executable, for xmem's allocation hooks; 0 if there's none.
+uint64_t MainModuleExport(const char* symbol) noexcept
+{
+    try
+    {
+        auto* const manager = ModuleManager::Active();
+        const auto* const main = manager == nullptr ? nullptr : manager->FindByHandle(manager->MainModuleHandle());
+        return main == nullptr ? 0 : manager->FindExport(main->Name, symbol).value_or(0);
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
 HMODULE WINAPI LoadLibraryExWShim(LPCWSTR name, HANDLE /*file*/, DWORD /*flags*/) noexcept
 {
     return Kernel::GuardShim<HMODULE>("LoadLibraryExW", nullptr, nullptr,
@@ -347,6 +362,7 @@ constexpr DWORD kCxxParameterCount = 4;
 
 bool RegisterLoaderShims(Kernel::ShimRegistry& shims)
 {
+    Kernel::SetTitleExportLookup(&MainModuleExport);
     Kernel::ShimModule kernel("kernel32.dll", Kernel::StubKind::Win32Import);
     kernel.AddAlias("kernelbase.dll");
     kernel.AddAlias("api-ms-win-core-libraryloader-l1-2-0.dll");
