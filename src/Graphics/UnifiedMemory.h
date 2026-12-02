@@ -108,6 +108,13 @@ public:
     [[nodiscard]] uint64_t Expose(uint64_t desktop, uint64_t size) noexcept;
     void Unexpose(uint64_t title) noexcept;
 
+    // Console physical pages (Kernel::PhysicalMemory): each section's own view is opened as a heap, and title
+    // addresses its pages are mapped at translate to that heap, so they're GPU-visible like unified memory.
+    void AddSection(void* view, uint64_t bytes) noexcept;
+    void RemoveSection(void* view) noexcept;
+    // `bytes` at `title` now show `backing` in a section's view, or nothing if it's null.
+    void MapPhysical(uint64_t title, uint64_t bytes, const void* backing) noexcept;
+
     struct Statistics
     {
         uint64_t SystemBytes = 0; // In blocks the title holds.
@@ -115,6 +122,7 @@ public:
         uint64_t Allocations = 0;
         uint64_t Arenas = 0;
         uint64_t ArenaBytes = 0; // Reserved by arenas, used or not.
+        uint64_t PhysicalBytes = 0; // Physical pages mapped where the GPU sees them.
     };
     [[nodiscard]] Statistics Stats() const;
     [[nodiscard]] std::optional<MemoryPool> PoolOf(const void* address) const;
@@ -143,14 +151,16 @@ private:
     Arena* NewPageArena(UniquePages pages, uint64_t size, bool dedicated);
     Arena* NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated);
     bool OpenPages(Arena& arena);
+    Arena* ArenaAt(uint64_t view) const noexcept;
     bool Back(Arena& arena, D3D12_RESOURCE_FLAGS flags);
     bool MapBlock(const Block& block);
     void UnmapBlock(const Block& block);
     static void ZeroReused(Arena& arena, uint64_t offset, uint64_t size, void* cpu) noexcept;
     void Release(Block block);
-    void DestroyArena(Arena* arena);
+    void DestroyArena(Arena& arena);
     [[nodiscard]] bool VideoFits(uint64_t size) const;
     [[nodiscard]] const Block* FindLocked(uint64_t title) const;
+    [[nodiscard]] uint64_t ContiguousLocked(const Block& block) const;
 
     GpuAddressMap m_map;
     mutable std::mutex m_mutex;

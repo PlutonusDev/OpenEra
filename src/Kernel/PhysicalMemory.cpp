@@ -47,6 +47,17 @@ struct HandleCloser
 };
 using UniqueHandle = std::unique_ptr<void, HandleCloser>;
 
+struct ViewUnmapper
+{
+    void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
+};
+using UniqueView = std::unique_ptr<void, ViewUnmapper>;
+
+void* At(void* view, uint64_t offset) noexcept
+{
+    return std::bit_cast<void*>(std::bit_cast<uint64_t>(view) + offset);
+}
+
 // Sections are made at least this large, in whole clusters.
 constexpr uint64_t kSectionPages = 1024;
 
@@ -61,6 +72,8 @@ enum class EntryState : uint8_t
 struct PhysicalMemory::Section
 {
     UniqueHandle Handle;
+    // The whole section, for zeroing pages and for the GPU. Null if it couldn't be mapped.
+    UniqueView View;
     uint64_t First = 0;
     uint64_t Pages = 0;
     Core::RangeAllocator Free;
@@ -75,6 +88,7 @@ struct PhysicalMemory::Region
     uint64_t EntryBytes = 0;
     bool ReadOnly = false;
     std::vector<EntryState> Entries;
+    std::vector<uint64_t> Pages; // The page each mapped entry starts at.
 };
 
 // Running out of memory for it ends the process, as it would for any static.
@@ -96,6 +110,11 @@ PhysicalMemory::PhysicalMemory() = default;
         {
             Release(std::bit_cast<void*>(m_regions.begin()->first));
         }
+        const std::scoped_lock lock(m_mutex);
+        for (const auto& [first, section] : m_sections)
+        {
+            RemoveSection(*section);
+        }
     }
     catch (...) // NOLINT(bugprone-empty-catch): what's left goes with the process.
     {
@@ -110,7 +129,9 @@ bool PhysicalMemory::Supported() noexcept
 
 PhysicalMemory::Section* PhysicalMemory::NewSection(uint64_t pages)
 {
-    const uint64_t count = ((std::max(pages, kSectionPages) + kClusterPages - 1) / kClusterPages) * kClusterPages;
+    const uint64_t count =
+        ((std::min(std::max(pages, kSectionPages), kLargestSectionPages) + kClusterPages - 1) / kClusterPages) *
+        kClusterPages;
     // The size goes in as its high and low halves.
     const auto halves = std::bit_cast<std::array<DWORD, 2>>(count * kPageBytes);
     UniqueHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, halves.back(),
@@ -120,12 +141,53 @@ PhysicalMemory::Section* PhysicalMemory::NewSection(uint64_t pages)
         return nullptr;
     }
     auto section = std::make_unique<Section>();
+    section->View.reset(MapViewOfFile(handle.get(), FILE_MAP_WRITE, 0, 0, count * kPageBytes));
     section->Handle = std::move(handle);
     section->First = m_nextPage;
     section->Pages = count;
     section->Free = Core::RangeAllocator(m_nextPage, count);
     m_nextPage += count;
-    return m_sections.emplace(section->First, std::move(section)).first->second.get();
+    Section* const added = m_sections.emplace(section->First, std::move(section)).first->second.get();
+    if (m_observer.SectionAdded != nullptr && added->View)
+    {
+        m_observer.SectionAdded(added->View.get(), added->Pages * kPageBytes);
+    }
+    return added;
+}
+
+// Called with the lock held, before the section goes.
+void PhysicalMemory::RemoveSection(const Section& section) noexcept
+{
+    if (m_observer.SectionRemoved != nullptr && section.View)
+    {
+        m_observer.SectionRemoved(section.View.get());
+    }
+}
+
+void PhysicalMemory::SetGpuObserver(const GpuObserver& observer)
+{
+    const std::scoped_lock lock(m_mutex);
+    m_observer = observer;
+    for (const auto& [first, section] : m_sections)
+    {
+        if (m_observer.SectionAdded != nullptr && section->View)
+        {
+            m_observer.SectionAdded(section->View.get(), section->Pages * kPageBytes);
+        }
+    }
+    for (const auto& [base, region] : m_regions)
+    {
+        for (uint64_t entry = 0; entry < region->Entries.size() && m_observer.Mapped != nullptr; ++entry)
+        {
+            const Section* const section =
+                region->Entries.at(entry) == EntryState::Mapped ? SectionOf(region->Pages.at(entry)) : nullptr;
+            if (section != nullptr && section->View)
+            {
+                m_observer.Mapped(base + (entry * region->EntryBytes), region->EntryBytes,
+                                  At(section->View.get(), (region->Pages.at(entry) - section->First) * kPageBytes));
+            }
+        }
+    }
 }
 
 PhysicalMemory::Section* PhysicalMemory::SectionOf(uint64_t page) const
@@ -155,6 +217,12 @@ void PhysicalMemory::Zero(Section& section, uint64_t first, uint64_t count) noex
     if (index < section.HighWater)
     {
         const uint64_t used = std::min(count, section.HighWater - index);
+        if (section.View)
+        {
+            std::memset(At(section.View.get(), index * kPageBytes), 0, used * kPageBytes);
+            section.HighWater = std::max(section.HighWater, index + count);
+            return;
+        }
         const auto offset = std::bit_cast<std::array<DWORD, 2>>(index * kPageBytes);
         if (void* const view =
                 MapViewOfFile(section.Handle.get(), FILE_MAP_WRITE, offset.back(), offset.front(), used * kPageBytes))
@@ -223,7 +291,7 @@ bool PhysicalMemory::Free(std::span<const uint64_t> pages)
     // Empty sections go, but one is kept for the next allocation. Mapped views keep their pages alive.
     bool spare = false;
     std::erase_if(m_sections,
-                  [&spare](const auto& entry) noexcept
+                  [this, &spare](const auto& entry) noexcept
                   {
                       if (!entry.second->Free.Empty())
                       {
@@ -234,6 +302,7 @@ bool PhysicalMemory::Free(std::span<const uint64_t> pages)
                           spare = true;
                           return false;
                       }
+                      RemoveSection(*entry.second);
                       return true;
                   });
     return all;
@@ -353,8 +422,12 @@ void PhysicalMemory::UnmapEntry(Region& region, uint64_t entry) noexcept
 {
     if (region.Entries.at(entry) == EntryState::Mapped)
     {
-        Api().UnmapViewOfFile2(GetCurrentProcess(), std::bit_cast<void*>(region.Base + (entry * region.EntryBytes)),
-                               MEM_PRESERVE_PLACEHOLDER);
+        const uint64_t address = region.Base + (entry * region.EntryBytes);
+        if (m_observer.Mapped != nullptr)
+        {
+            m_observer.Mapped(address, region.EntryBytes, nullptr);
+        }
+        Api().UnmapViewOfFile2(GetCurrentProcess(), std::bit_cast<void*>(address), MEM_PRESERVE_PLACEHOLDER);
         region.Entries.at(entry) = EntryState::Placeholder;
     }
 }
@@ -393,6 +466,13 @@ bool PhysicalMemory::MapEntry(Region& region, uint64_t entry, uint64_t number)
         return false;
     }
     region.Entries.at(entry) = EntryState::Mapped;
+    region.Pages.resize(region.Entries.size());
+    region.Pages.at(entry) = page;
+    if (m_observer.Mapped != nullptr && section->View)
+    {
+        m_observer.Mapped(std::bit_cast<uint64_t>(address), region.EntryBytes,
+                          At(section->View.get(), (page - section->First) * kPageBytes));
+    }
     return true;
 }
 

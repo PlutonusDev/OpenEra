@@ -21,6 +21,7 @@ namespace OpenEra::Kernel
 // - A reservation is a placeholder. Mapping a page there splits off the entry's placeholder and maps a
 //   view of the frame into it; unmapping puts the placeholder back.
 // - Views keep their section's pages alive, so freeing pages while they're mapped doesn't unmap them.
+// - Each section also has a view of its own, which the GPU opens, so what's mapped is GPU-visible (GpuObserver).
 // Thread-safe.
 class PhysicalMemory
 {
@@ -28,6 +29,20 @@ public:
     static constexpr uint64_t kPageBytes = 0x1'0000;
     static constexpr uint64_t kClusterPages = 32; // 2 MiB.
     static constexpr uint64_t kFramesPerPage = kPageBytes / 0x1000;
+    // Sections are at most this large: CPU-visible heaps must be smaller than 4 GiB on some GPUs.
+    static constexpr uint64_t kLargestSectionPages = 0x8000; // 2 GiB.
+
+    // Told about sections and mappings, with this instance's lock held, so the GPU can see the same memory.
+    struct GpuObserver
+    {
+        // A section's own view, `bytes` long, and when it goes (after its mappings).
+        void (*SectionAdded)(void* view, uint64_t bytes) noexcept = nullptr;
+        void (*SectionRemoved)(void* view) noexcept = nullptr;
+        // `bytes` at `address` show the section memory at `backing` in its section's view; null when unmapped.
+        void (*Mapped)(uint64_t address, uint64_t bytes, const void* backing) noexcept = nullptr;
+    };
+    // Tells `observer` about the sections and mappings there are already, then what changes.
+    void SetGpuObserver(const GpuObserver& observer);
 
     // The process-wide instance. Never destroyed: views of its sections may outlive anything.
     [[nodiscard]] static PhysicalMemory& Instance() noexcept;
@@ -78,7 +93,8 @@ private:
     static std::optional<uint64_t> PageOf(uint64_t number) noexcept;
     static void Zero(Section& section, uint64_t first, uint64_t count) noexcept;
     bool MapEntry(Region& region, uint64_t entry, uint64_t number);
-    static void UnmapEntry(Region& region, uint64_t entry) noexcept;
+    void UnmapEntry(Region& region, uint64_t entry) noexcept;
+    void RemoveSection(const Section& section) noexcept;
     Region* RegionOf(uint64_t address) const;
     // The reservation at `address`, taking in a placeholder the title made and split itself.
     Region* RegionOrPlaceholder(uint64_t address);
@@ -88,5 +104,6 @@ private:
     std::map<uint64_t, std::unique_ptr<Region>> m_regions;   // By base address.
     uint64_t m_nextPage = 0x1000;
     uint64_t m_allocated = 0;
+    GpuObserver m_observer;
 };
 } // namespace OpenEra::Kernel

@@ -19,6 +19,7 @@
 #include "Graphics/GraphicsShims.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
+#include "Kernel/PhysicalMemory.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
 #include "Loader/ModuleManager.h"
@@ -609,4 +610,87 @@ TEST_CASE("Blocks larger than one heap are made of parts the CPU sees as one ran
     REQUIRE(VirtualQuery(block, &info, sizeof(info)) == sizeof(info));
     CHECK(info.State == MEM_FREE);
     CHECK(info.RegionSize >= kSize);
+}
+
+namespace
+{
+// The unified memory a test's physical pages report to: observers are plain functions.
+UnifiedMemory* g_physicalTarget = nullptr;
+
+OpenEra::Kernel::PhysicalMemory::GpuObserver ObserverFor(UnifiedMemory& memory)
+{
+    g_physicalTarget = &memory;
+    return {.SectionAdded = [](void* view, uint64_t bytes) noexcept { g_physicalTarget->AddSection(view, bytes); },
+            .SectionRemoved = [](void* view) noexcept { g_physicalTarget->RemoveSection(view); },
+            .Mapped = [](uint64_t address, uint64_t bytes, const void* backing) noexcept
+            { g_physicalTarget->MapPhysical(address, bytes, backing); }};
+}
+} // namespace
+
+TEST_CASE("Physical pages are GPU-visible where they're mapped", "[graphics][memory]")
+{
+    using OpenEra::Kernel::PhysicalMemory;
+    const auto device = WarpDevice();
+    if (!device || !PhysicalMemory::Supported())
+    {
+        SKIP("no Direct3D 12 software adapter or placeholders");
+    }
+    // Declared first, so the pages' sections leave it before it goes.
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    PhysicalMemory physical;
+    Copier copier(*device.Get());
+
+    // A cluster mapped before the observer is set is replayed to it.
+    std::array<uint64_t, PhysicalMemory::kClusterPages> pages{};
+    REQUIRE(physical.Allocate(pages, true) == pages.size());
+    auto* const base = static_cast<uint8_t*>(physical.Reserve(2 * k2M, k64K, false, 0));
+    REQUIRE(base != nullptr);
+    const auto title = std::bit_cast<uint64_t>(base);
+    REQUIRE(physical.Map(base, pages.size(), pages));
+    CHECK_FALSE(memory.Translate(title).has_value());
+    physical.SetGpuObserver(ObserverFor(memory));
+    REQUIRE(memory.Translate(title).has_value());
+    CHECK(memory.Stats().PhysicalBytes == k2M);
+    CHECK(memory.Stats().Allocations == 0);
+
+    // Consecutive pages are one GPU range, so a buffer can be placed across them.
+    CHECK(*memory.Translate(title + (5 * k64K) + 0x40) == *memory.Translate(title) + (5 * k64K) + 0x40);
+    ComPtr<ID3D12Resource> placed;
+    uint64_t offset = 0;
+    REQUIRE(SUCCEEDED(
+        memory.CreatePlacedResource(title, Buffer(k2M), D3D12_RESOURCE_STATE_COMMON, nullptr, placed, offset)));
+    CHECK(placed->GetGPUVirtualAddress() + offset == *memory.Translate(title));
+
+    // The GPU reads what the CPU wrote, across a page boundary.
+    const std::span bytes(base, 2 * k2M);
+    std::ranges::fill(bytes.subspan(k64K - 0x80, 0x100), uint8_t{0xA7});
+    const auto readback = Committed(*device.Get(), D3D12_HEAP_TYPE_READBACK, 0x100, D3D12_RESOURCE_STATE_COPY_DEST);
+    copier.Copy(*readback.Get(), 0, *placed.Get(), offset + k64K - 0x80, 0x100);
+    void* seen = nullptr;
+    REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &seen)));
+    CHECK(std::ranges::all_of(std::span(static_cast<const uint8_t*>(seen), 0x100),
+                              [](uint8_t value) { return value == 0xA7; }));
+    readback->Unmap(0, nullptr);
+
+    // A page mapped a second time is the same memory: the GPU's write shows through both addresses.
+    REQUIRE(physical.Map(bytes.subspan(k2M).data(), 1, std::span(pages).first(1)));
+    REQUIRE(memory.Translate(title + k2M).has_value());
+    const auto upload = Committed(*device.Get(), D3D12_HEAP_TYPE_UPLOAD, 0x100, D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* filled = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &filled)));
+    std::memset(filled, 0x5E, 0x100);
+    upload->Unmap(0, nullptr);
+    copier.Copy(*placed.Get(), offset, *upload.Get(), 0, 0x100);
+    CHECK(bytes.front() == 0x5E);
+    CHECK(bytes[k2M + 0xFF] == 0x5E);
+
+    // Unmapping and releasing take the GPU's view away too.
+    placed.Reset();
+    REQUIRE(physical.Map(bytes.subspan(k2M).data(), 1, {}));
+    CHECK_FALSE(memory.Translate(title + k2M).has_value());
+    REQUIRE(physical.Release(base));
+    CHECK_FALSE(memory.Translate(title).has_value());
+    CHECK(memory.Stats().PhysicalBytes == 0);
+    CHECK(physical.Free(pages));
 }
