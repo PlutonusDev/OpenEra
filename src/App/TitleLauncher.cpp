@@ -23,6 +23,7 @@
 #include "App/Splash.h"
 #include "Core/Logger.h"
 #include "Graphics/GraphicsShims.h"
+#include "Kernel/AudioShims.h"
 #include "Kernel/CpuEmulation.h"
 #include "Kernel/ExitShims.h"
 #include "Kernel/GameRuntimeShims.h"
@@ -434,7 +435,8 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
                                    executable->Name, executable->TargetDeviceFamily, ReportTime()));
     if (!Loader::RegisterLoaderShims(session->Shims) ||
         !Graphics::RegisterGraphicsShims(session->Shims, &session->Stubs) ||
-        !Kernel::RegisterGameRuntimeShims(session->Shims, &session->Stubs))
+        !Kernel::RegisterGameRuntimeShims(session->Shims, &session->Stubs) ||
+        !Kernel::RegisterAudioShims(session->Shims))
     {
         result.Error = LaunchError::LoadFailed;
         return result;
