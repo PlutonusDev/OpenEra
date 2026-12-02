@@ -252,15 +252,23 @@ TEST_CASE("Unified memory is shared by the CPU and the GPU", "[graphics][memory]
     CHECK(FAILED(memory.CreatePlacedResource(title + (4 * k64K), Buffer(0x100), D3D12_RESOURCE_STATE_COMMON, nullptr,
                                              view, viewOffset)));
 
-    // VirtualFree: a size or an inner address is refused, decommitting keeps the pages, releasing frees.
+    // VirtualFree: a size or an inner address is refused for a release. Decommitted pages stay mapped for the GPU,
+    // and committing them again clears them, but only them.
     int result = TRUE;
     CHECK(memory.Free(block, k64K, MEM_RELEASE, result));
     CHECK(result == FALSE);
     CHECK(memory.Free(block + k64K, 0, MEM_RELEASE, result));
     CHECK(result == FALSE);
-    CHECK(memory.Free(block, k64K, MEM_DECOMMIT, result));
+    std::ranges::fill(bytes.subspan(0x1000, 0x3000), uint8_t{0x4D});
+    CHECK(memory.Free(block + 0x1000, 0x1000, MEM_DECOMMIT, result));
     CHECK(result == TRUE);
+    CHECK(memory.Translate(title + 0x1000).has_value());
+    CHECK(memory.Commit(block, 3 * 0x1000));
     CHECK(bytes.front() == 0xC3);
+    CHECK(std::ranges::all_of(bytes.subspan(0x1000, 0x1000), [](uint8_t value) { return value == 0; }));
+    CHECK(bytes[0x2000] == 0x4D);
+    CHECK(memory.Commit(block + 0x1000, 0x1000)); // Committed already: nothing to clear.
+    CHECK_FALSE(memory.Commit(&result, 4));
     placed.Reset();
     view.Reset();
     CHECK(memory.Free(block, 0, MEM_RELEASE, result));
@@ -275,6 +283,17 @@ TEST_CASE("Unified memory is shared by the CPU and the GPU", "[graphics][memory]
     REQUIRE(aligned != nullptr);
     CHECK(std::bit_cast<uint64_t>(aligned) % k2M == 0);
     CHECK(memory.Free(aligned, 0, MEM_RELEASE, result));
+
+    // The process's own pages (an address limit keeps a block in them) go back to the system when decommitted.
+    auto* const paged = static_cast<uint8_t*>(memory.Allocate(nullptr, 2 * k64K, k64K, uint64_t{1} << 40, false));
+    REQUIRE(paged != nullptr);
+    const std::span pagedBytes(paged, 2 * k64K);
+    std::ranges::fill(pagedBytes, uint8_t{0x77});
+    CHECK(memory.Free(paged, k64K, MEM_DECOMMIT, result));
+    CHECK(memory.Commit(paged, k64K));
+    CHECK(std::ranges::all_of(pagedBytes.first(k64K), [](uint8_t value) { return value == 0; }));
+    CHECK(std::ranges::all_of(pagedBytes.subspan(k64K), [](uint8_t value) { return value == 0x77; }));
+    CHECK(memory.Free(paged, 0, MEM_RELEASE, result));
     CHECK(memory.Stats().Allocations == 0);
 }
 

@@ -24,6 +24,7 @@ namespace
 using Microsoft::WRL::ComPtr;
 
 constexpr uint64_t kPage = GpuAddressMap::kPageSize;
+constexpr uint64_t kSmallPage = 0x1000;
 constexpr uint64_t kLargePage = uint64_t{2} << 20;
 // Backing buffers are split down to this size when the GPU refuses larger ones.
 constexpr uint64_t kMinimumBuffer = uint64_t{256} << 20;
@@ -779,14 +780,29 @@ bool UnifiedMemory::Free(void* address, uint64_t size, uint32_t freeType, int& r
             }
             for (const Block& part : released)
             {
+                std::ignore = TakeDiscardedLocked(part.Title, part.Title + part.Size);
                 Release(part);
             }
             result = TRUE;
         }
         else if ((freeType & MEM_DECOMMIT) != 0)
         {
-            // The GPU's buffers cover the whole block, so its pages stay committed.
-            ReportPartial("VirtualFree GPU-visible", "decommitting graphics memory keeps it committed");
+            // The GPU's buffers cover the whole block, so its pages stay committed. The process's own pages go
+            // back to the system, though, and all are cleared when committed again, as decommitted memory is.
+            const uint64_t end = block->Title + block->Size;
+            const uint64_t first = title & ~(kSmallPage - 1);
+            const uint64_t last = size == 0 ? end : std::min(end, RoundUp(title + size, kSmallPage));
+            if (size == 0 && title != block->Title)
+            {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return true;
+            }
+            if (block->Home->Pages)
+            {
+                std::ignore = DiscardVirtualMemory(std::bit_cast<void*>(first), last - first);
+            }
+            std::ignore = TakeDiscardedLocked(first, last);
+            m_discarded.emplace(first, last);
             result = TRUE;
         }
         else
@@ -799,6 +815,63 @@ bool UnifiedMemory::Free(void* address, uint64_t size, uint32_t freeType, int& r
     {
         return false;
     }
+}
+
+bool UnifiedMemory::Commit(void* address, uint64_t size) noexcept
+{
+    try
+    {
+        std::unique_lock lock(m_mutex);
+        const auto title = std::bit_cast<uint64_t>(address);
+        const Block* const block = FindLocked(title);
+        if (block == nullptr || block->Home == nullptr || block->Home->External)
+        {
+            return false;
+        }
+        const uint64_t end = std::min(block->Title + block->Size, RoundUp(title + std::max<uint64_t>(size, 1), kSmallPage));
+        const auto cleared = TakeDiscardedLocked(title & ~(kSmallPage - 1), end);
+        lock.unlock();
+        for (const auto& [from, to] : cleared)
+        {
+            std::memset(std::bit_cast<void*>(from), 0, to - from);
+        }
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+// Takes [start, end) out of the decommitted ranges, returning the parts of it that were in them.
+std::vector<std::pair<uint64_t, uint64_t>> UnifiedMemory::TakeDiscardedLocked(uint64_t start, uint64_t end)
+{
+    std::vector<std::pair<uint64_t, uint64_t>> taken;
+    auto at = m_discarded.upper_bound(start);
+    if (at != m_discarded.begin())
+    {
+        at = std::prev(at);
+    }
+    while (at != m_discarded.end() && at->first < end)
+    {
+        const auto [from, to] = *at;
+        if (to <= start)
+        {
+            ++at;
+            continue;
+        }
+        at = m_discarded.erase(at);
+        if (from < start)
+        {
+            m_discarded.emplace(from, start);
+        }
+        if (to > end)
+        {
+            m_discarded.emplace(end, to);
+        }
+        taken.emplace_back(std::max(from, start), std::min(to, end));
+    }
+    return taken;
 }
 
 // Called with the lock held, the block already out of m_blocks.

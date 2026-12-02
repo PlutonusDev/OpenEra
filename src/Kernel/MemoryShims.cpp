@@ -30,12 +30,21 @@ struct GraphicsHooks
 {
     std::atomic<decltype(GraphicsMemory::Allocate)> Allocate{nullptr};
     std::atomic<decltype(GraphicsMemory::Free)> Free{nullptr};
+    std::atomic<decltype(GraphicsMemory::Commit)> Commit{nullptr};
 };
 
 GraphicsHooks& Hooks() noexcept
 {
     static GraphicsHooks hooks;
     return hooks;
+}
+
+// A commit of graphics memory that's already there (it stays committed): true if graphics memory took it.
+bool CommitGraphics(LPVOID address, SIZE_T size, DWORD allocationType) noexcept
+{
+    auto* const commit = Hooks().Commit.load();
+    return commit != nullptr && address != nullptr && (allocationType & kMemCommit) != 0 &&
+           (allocationType & kMemReserve) == 0 && commit(address, size);
 }
 
 // VirtualAlloc2 (Windows 10 1803+), looked up so older systems still load.
@@ -114,6 +123,10 @@ LPVOID WINAPI VirtualAllocShim(LPVOID address, SIZE_T size, DWORD allocationType
                              [=]
                              {
                                  const auto flags = Sanitize("kernel32", "VirtualAlloc", allocationType, protection);
+                                 if (CommitGraphics(address, size, flags.AllocationType))
+                                 {
+                                     return address;
+                                 }
                                  if (flags.GpuVisible)
                                  {
                                      ReportPartialShim(StubKind::Win32Import, "kernel32", "VirtualAlloc GPU-visible",
@@ -167,6 +180,10 @@ LPVOID WINAPI XMemVirtualAllocShim(LPVOID address, SIZE_T size, DWORD allocation
             Core::LogTrace("XMemVirtualAlloc({}, {:#x}, type {:#x}, attributes {:#x}, protection {:#x})", address, size,
                            allocationType, attributes, protection);
             auto flags = Sanitize("xmem", "XMemVirtualAlloc", allocationType, protection);
+            if (CommitGraphics(address, size, flags.AllocationType))
+            {
+                return address;
+            }
             const uint64_t limit = AddressLimit(attributes);
             // Address space physical pages are mapped into later: new, or a placeholder of the title's own
             // that it replaces with such a reservation (a retail title does, for its descriptor memory).
@@ -448,6 +465,7 @@ void SetGraphicsMemory(GraphicsMemory memory) noexcept
 {
     Hooks().Allocate.store(memory.Allocate);
     Hooks().Free.store(memory.Free);
+    Hooks().Commit.store(memory.Commit);
 }
 
 bool AddMemoryExports(ShimModule& kernel32)

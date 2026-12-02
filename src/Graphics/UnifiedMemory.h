@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <d3d12.h>
@@ -81,6 +82,9 @@ public:
     // VirtualFree for unified memory. False if `address` isn't in it; otherwise `result` is what
     // VirtualFree returns.
     bool Free(void* address, uint64_t size, uint32_t freeType, int& result) noexcept;
+    // VirtualAlloc(MEM_COMMIT) of unified memory, which stays committed: what was decommitted is cleared.
+    // False if `address` isn't in it.
+    bool Commit(void* address, uint64_t size) noexcept;
 
     // The desktop GPU address for a title address, if it's in unified memory or an exposed range.
     [[nodiscard]] std::optional<uint64_t> Translate(uint64_t title) const noexcept { return m_map.Translate(title); }
@@ -166,6 +170,7 @@ private:
     [[nodiscard]] bool VideoFits(uint64_t size) const;
     [[nodiscard]] const Block* FindLocked(uint64_t title) const;
     [[nodiscard]] uint64_t ContiguousLocked(const Block& block) const;
+    std::vector<std::pair<uint64_t, uint64_t>> TakeDiscardedLocked(uint64_t start, uint64_t end);
 
     GpuAddressMap m_map;
     mutable std::mutex m_mutex;
@@ -177,6 +182,8 @@ private:
         uint64_t References = 0;
     };
     std::map<uint64_t, Exposure> m_exposures; // By desktop address.
+    // Decommitted ranges, start to end, to clear when they're committed again.
+    std::map<uint64_t, uint64_t> m_discarded;
     std::vector<std::unique_ptr<Arena>> m_arenas;
     std::atomic<DeviceFactory> m_factory{nullptr};
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;
