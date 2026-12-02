@@ -212,13 +212,14 @@ namespace
 std::vector<std::string> MemoryDumps()
 {
     std::vector<std::string> lines;
-    std::array<char, 1024> value{};
-    const DWORD length = GetEnvironmentVariableA("OPENERA_CRASH_DUMP", value.data(), static_cast<DWORD>(value.size()));
+    constexpr DWORD kLongest = 1024;
+    std::array<char, kLongest> value{};
+    const DWORD length = GetEnvironmentVariableA("OPENERA_CRASH_DUMP", value.data(), kLongest);
     if (length == 0 || length >= value.size())
     {
         return lines;
     }
-    const auto read = [](uint64_t address, std::span<uint8_t> out)
+    const auto read = [](uint64_t address, std::span<uint8_t> out) noexcept
     {
         SIZE_T done = 0;
         return ReadProcessMemory(GetCurrentProcess(), std::bit_cast<const void*>(address), out.data(), out.size(),

@@ -2984,9 +2984,8 @@ ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, U
 
 // list slot 71: write a 32-bit value once earlier work is done, (GPU address, value, flush, flags), as slot 72
 // writes 64 bits. Observed writing 0 into memory the title then reads.
-[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListWrite32BottomOfPipe(StandIn* self,
-                                                                        D3D12_GPU_VIRTUAL_ADDRESS address, UINT value,
-                                                                        UINT /*flush*/, UINT /*flags*/) noexcept
+[[gsl::suppress("f.6"), gsl::suppress("f.23")]] void STDMETHODCALLTYPE ListWrite32BottomOfPipe(
+    StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT value, UINT /*flush*/, UINT /*flags*/) noexcept
 {
     auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
     ComPtr<ID3D12GraphicsCommandList2> immediate;
@@ -3002,7 +3001,7 @@ ListFillMemory(StandIn* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, U
             CommandsOf(*self).CpuWrites.push_back(CpuWrite{.Address = address, .Value = value, .Bytes = sizeof(value)});
             return;
         }
-        ID3D12Resource* const buffer = range->Buffer.Get();
+        ID3D12Resource* const buffer = range->Buffer.Get(); // Tested just above.
         const auto before = StateBarrier(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &before);
         const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER parameter{.Dest = buffer->GetGPUVirtualAddress() + range->Offset,
