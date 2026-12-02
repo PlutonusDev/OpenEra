@@ -1165,3 +1165,67 @@ TEST_CASE("Console samplers, page pools, fence addresses and resource descriptio
     }
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
+
+TEST_CASE("Console executions run lists and land their writes to title memory", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    void* queue = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    if (FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(
+            slot(device, 8))(device, &queueDesc, __uuidof(ID3D12CommandQueue), &queue) == E_NOTIMPL)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    void* allocator = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(slot(device, 9))(
+                device, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &allocator) == S_OK);
+    const std::array<uint64_t, 2> listDesc{};
+    using CreateList = HRESULT STDMETHODCALLTYPE(void*, const std::array<uint64_t, 2>*, void*, void*, REFIID, void**);
+    void* list = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<CreateList>(slot(device, 73))(device, &listDesc, allocator, nullptr,
+                                                       __uuidof(ID3D12GraphicsCommandList), &list) == S_OK);
+
+    // list 71: a 32-bit value into memory the GPU can't address lands when the list is executed.
+    uint32_t marker = 7; // NOLINT(misc-const-correctness): the list writes it through its address.
+    using Write32 = void STDMETHODCALLTYPE(void*, uint64_t, UINT, UINT, UINT);
+    FromShimProc<Write32>(slot(list, 71))(list, std::bit_cast<uint64_t>(&marker), 42, 0, 0);
+    // list 146: barrier groups; 101: driver hints answer 0.
+    FromShimProc<void STDMETHODCALLTYPE(void*, UINT, const void*)>(slot(list, 146))(list, 1, nullptr);
+    CHECK(FromShimProc<uint64_t STDMETHODCALLTYPE(void*, uint64_t, uint64_t)>(slot(list, 101))(list, 1, 2) == 0);
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*)>(slot(list, 9))(list) == S_OK);
+    CHECK(marker == 7);
+
+    // queue 35: the console's execution, (count, lists, frame token, flags).
+    using ExecuteConsole = void STDMETHODCALLTYPE(void*, UINT, void* const*, uint64_t, UINT);
+    const std::array<void*, 1> lists{list};
+    FromShimProc<ExecuteConsole>(slot(queue, 35))(queue, 1, lists.data(), 0, 0);
+    CHECK(marker == 42);
+
+    // queue 34: the console's signal, with sync settings.
+    void* fence = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(slot(device, 36))(
+                device, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &fence) == S_OK);
+    using SignalConsole = HRESULT STDMETHODCALLTYPE(void*, void*, UINT64, const void*, const void*);
+    REQUIRE(FromShimProc<SignalConsole>(slot(queue, 34))(queue, fence, 3, nullptr, nullptr) == S_OK);
+    for (int wait = 0; wait < 2000 && FromShimProc<UINT64 STDMETHODCALLTYPE(void*)>(slot(fence, 8))(fence) != 3; ++wait)
+    {
+        Sleep(1);
+    }
+    CHECK(FromShimProc<UINT64 STDMETHODCALLTYPE(void*)>(slot(fence, 8))(fence) == 3);
+
+    for (void* const object : {fence, list, allocator, queue, device})
+    {
+        CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(object, 2))(object) == 0);
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}
