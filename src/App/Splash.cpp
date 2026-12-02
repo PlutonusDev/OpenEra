@@ -24,15 +24,19 @@ namespace
 constexpr const wchar_t* kClassName = L"OpenEraSplash";
 constexpr UINT_PTR kFrameTimer = 1;
 constexpr UINT kFrameMs = 16;
-constexpr double kFadeIn = 0.35;
-constexpr double kRise = 0.9;
-constexpr double kFadeOut = 0.45;
-// Titles that present at once still get the whole intro rather than a flicker.
-constexpr double kLeastShown = 1.4;
-constexpr double kTurnsPerSecond = 0.85;
-constexpr int kDots = 12;
 // Title windows are looked for every few frames until one shows.
 constexpr int kSearchEvery = 6;
+
+// The timeline, in seconds.
+constexpr double kFadeIn = 0.25;
+constexpr double kRingsFrom = 0.05;
+constexpr double kRingsFor = 0.7;
+constexpr double kBarsFrom = 0.45;
+constexpr double kBarsFor = 0.6;
+constexpr double kWordsFrom = 0.7;
+constexpr double kWordsFor = 0.5;
+constexpr double kSweepEvery = 1.4;
+constexpr double kFadeOut = 0.35;
 
 struct Colour
 {
@@ -41,10 +45,13 @@ struct Colour
     double Blue = 0;
 };
 
-constexpr Colour kBackground{.Red = 11, .Green = 13, .Blue = 18};
-constexpr Colour kWordmark{.Red = 240, .Green = 242, .Blue = 246};
-constexpr Colour kAccent{.Red = 92, .Green = 168, .Blue = 255};
-constexpr Colour kDim{.Red = 120, .Green = 128, .Blue = 142};
+// openera.space's palette.
+constexpr Colour kBackground{.Red = 0x11, .Green = 0x11, .Blue = 0x11};
+constexpr Colour kLine{.Red = 0x26, .Green = 0x26, .Blue = 0x26};
+constexpr Colour kForeground{.Red = 0xEC, .Green = 0xEB, .Blue = 0xE6};
+constexpr Colour kMuted{.Red = 0xA0, .Green = 0x9F, .Blue = 0x99};
+constexpr Colour kFaint{.Red = 0x6D, .Green = 0x6C, .Blue = 0x67};
+constexpr Colour kAccent{.Red = 0x23, .Green = 0xA9, .Blue = 0x5C};
 
 constexpr Colour Mix(const Colour& from, const Colour& to, double amount) noexcept
 {
@@ -83,6 +90,13 @@ constexpr double EaseOut(double amount) noexcept
     return 1 - (rest * rest * rest);
 }
 
+constexpr double EaseInOut(double amount) noexcept
+{
+    const double t = std::clamp(amount, 0.0, 1.0);
+    const double rest = 2 - (2 * t);
+    return t < 0.5 ? 4 * t * t * t : 1 - (rest * rest * rest / 2);
+}
+
 // The title's window: a visible top-level window of this process that isn't one of OpenEra's own.
 HWND FindTitleWindow() noexcept
 {
@@ -112,32 +126,172 @@ HWND FindTitleWindow() noexcept
     return search.Found;
 }
 
-// An antialiased disc in a top-down 32-bit DIB `width` pixels wide.
-[[gsl::suppress("type.1")]] void FillDisc(std::span<uint32_t> pixels, int width, double centreX, double centreY,
-                                          double radius, const Colour& colour) noexcept
+// The first installed face of `preferred`, else `fallback`.
+std::wstring_view FontFace(std::wstring_view preferred, std::wstring_view fallback) noexcept
+{
+    LOGFONTW query{};
+    query.lfCharSet = DEFAULT_CHARSET;
+    std::ranges::copy(preferred.substr(0, LF_FACESIZE - 1), std::begin(query.lfFaceName));
+    HDC screen = GetDC(nullptr);
+    // NOLINTNEXTLINE(misc-const-correctness): written through the callback context.
+    bool found = false;
+    EnumFontFamiliesExW(
+        screen, &query,
+        [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM context) noexcept -> int
+        {
+            *std::bit_cast<bool*>(context) = true;
+            return 0;
+        },
+        std::bit_cast<LPARAM>(&found), 0);
+    ReleaseDC(nullptr, screen);
+    return found ? preferred : fallback;
+}
+
+struct Point
+{
+    double X = 0;
+    double Y = 0;
+};
+
+[[nodiscard]] double Distance(const Point& from, const Point& to) noexcept
+{
+    return std::hypot(to.X - from.X, to.Y - from.Y);
+}
+
+// Distance from `point` to the segment from `start` to `end`.
+[[nodiscard]] double DistanceToSegment(const Point& point, const Point& start, const Point& end) noexcept
+{
+    const double dx = end.X - start.X;
+    const double dy = end.Y - start.Y;
+    const double length = (dx * dx) + (dy * dy);
+    const double along =
+        length <= 0 ? 0 : std::clamp((((point.X - start.X) * dx) + ((point.Y - start.Y) * dy)) / length, 0.0, 1.0);
+    return Distance(point, {.X = start.X + (along * dx), .Y = start.Y + (along * dy)});
+}
+
+// The mark, in units of its outer ring's radius around that ring's centre (y down): two rings, and an E of
+// three outlined bars traced out of them. Every stroke is kStroke wide.
+constexpr double kStroke = 0.135;
+constexpr double kInnerRing = 0.63;
+constexpr std::array<Point, 5> kTopBar{{{.X = 0.81, .Y = -0.70},
+                                        {.X = 2.33, .Y = -0.70},
+                                        {.X = 2.33, .Y = -1.03},
+                                        {.X = 0.66, .Y = -1.03},
+                                        {.X = 0.46, .Y = -0.90}}};
+constexpr std::array<Point, 4> kMiddleBar{
+    {{.X = 1.06, .Y = 0.13}, {.X = 2.05, .Y = 0.13}, {.X = 2.05, .Y = -0.13}, {.X = 1.06, .Y = -0.13}}};
+constexpr std::array<Point, 5> kBottomBar{{{.X = 0.81, .Y = 0.70},
+                                           {.X = 2.33, .Y = 0.70},
+                                           {.X = 2.33, .Y = 1.03},
+                                           {.X = 0.66, .Y = 1.03},
+                                           {.X = 0.46, .Y = 0.90}}};
+constexpr double kMarkLeft = -1.0 - (kStroke / 2);
+constexpr double kMarkRight = 2.33 + (kStroke / 2);
+constexpr double kMarkHalfHeight = 1.03 + (kStroke / 2);
+
+// Distance to the part of a ring drawn so far: `drawn` of a turn from the top, clockwise or not.
+[[nodiscard]] double DistanceToRing(const Point& point, double radius, double drawn, bool clockwise) noexcept
+{
+    if (drawn <= 0)
+    {
+        return 1e9;
+    }
+    constexpr double kTurn = 2 * std::numbers::pi;
+    double angle = std::atan2(point.Y, point.X) + (std::numbers::pi / 2); // From the top, clockwise on screen.
+    if (!clockwise)
+    {
+        angle = -angle;
+    }
+    angle = std::fmod(angle + (2 * kTurn), kTurn);
+    if (angle <= drawn * kTurn)
+    {
+        return std::abs(std::hypot(point.X, point.Y) - radius);
+    }
+    const double end = ((clockwise ? drawn : -drawn) * kTurn) - (std::numbers::pi / 2);
+    return std::min(Distance(point, {.X = 0, .Y = -radius}),
+                    Distance(point, {.X = radius * std::cos(end), .Y = radius * std::sin(end)}));
+}
+
+// Distance to the first `drawn` of a bar's length.
+[[nodiscard]] double DistanceToBar(const Point& point, std::span<const Point> bar, double drawn) noexcept
+{
+    double total = 0;
+    for (size_t i = 1; i < bar.size(); ++i)
+    {
+        total += Distance(bar.subspan(i - 1).front(), bar.subspan(i).front());
+    }
+    double left = drawn * total;
+    double nearest = 1e9;
+    for (size_t i = 1; i < bar.size() && left > 0; ++i)
+    {
+        const Point& start = bar.subspan(i - 1).front();
+        const Point& end = bar.subspan(i).front();
+        const double length = Distance(start, end);
+        const double part = length <= 0 ? 1 : std::min(1.0, left / length);
+        nearest = std::min(nearest, DistanceToSegment(point, start,
+                                                      {.X = start.X + ((end.X - start.X) * part),
+                                                       .Y = start.Y + ((end.Y - start.Y) * part)}));
+        left -= length;
+    }
+    return nearest;
+}
+
+// The mark centred on (`centreX`, `centreY`) with an outer ring `radius` pixels across, antialiased into a
+// top-down 32-bit DIB `width` pixels wide.
+[[gsl::suppress("type.1")]] void DrawMark(std::span<uint32_t> pixels, int width, double centreX, double centreY,
+                                          double radius, const SplashFrame& frame) noexcept
+{
+    if (width <= 0 || radius <= 0)
+    {
+        return;
+    }
+    const int height = static_cast<int>(pixels.size()) / width;
+    const int left = std::max(0, static_cast<int>(centreX + (kMarkLeft * radius)) - 2);
+    const int right = std::min(width - 1, static_cast<int>(centreX + (kMarkRight * radius)) + 2);
+    const int top = std::max(0, static_cast<int>(centreY - (kMarkHalfHeight * radius)) - 2);
+    const int bottom = std::min(height - 1, static_cast<int>(centreY + (kMarkHalfHeight * radius)) + 2);
+    const double halfStroke = kStroke * radius / 2;
+    const double barsTop = std::clamp(frame.Bars * 1.25, 0.0, 1.0);
+    const double barsMiddle = std::clamp((frame.Bars * 1.25) - 0.25, 0.0, 1.0);
+    for (int y = top; y <= bottom; ++y)
+    {
+        for (int x = left; x <= right; ++x)
+        {
+            const Point point{.X = (x + 0.5 - centreX) / radius, .Y = (y + 0.5 - centreY) / radius};
+            const double ring = std::min(DistanceToRing(point, 1.0, frame.Rings, true),
+                                         DistanceToRing(point, kInnerRing, frame.Rings, false));
+            const double bar =
+                std::min({DistanceToBar(point, kTopBar, barsTop), DistanceToBar(point, kMiddleBar, barsMiddle),
+                          DistanceToBar(point, kBottomBar, barsTop)});
+            const double white = std::clamp(halfStroke + 0.5 - (ring * radius), 0.0, 1.0);
+            const double green = std::clamp(halfStroke + 0.5 - (bar * radius), 0.0, 1.0);
+            if (white <= 0 && green <= 0)
+            {
+                continue;
+            }
+            uint32_t& pixel =
+                pixels.subspan((static_cast<size_t>(y) * static_cast<size_t>(width)) + static_cast<size_t>(x)).front();
+            pixel = ToPixel(Mix(Mix(FromPixel(pixel), kForeground, white), kAccent, green));
+        }
+    }
+}
+
+// A solid rectangle, clipped to the DIB.
+[[gsl::suppress("type.1")]] void FillArea(std::span<uint32_t> pixels, int width, RECT area,
+                                          const Colour& colour) noexcept
 {
     if (width <= 0)
     {
         return;
     }
     const int height = static_cast<int>(pixels.size()) / width;
-    const int left = std::max(0, static_cast<int>(centreX - radius - 1));
-    const int right = std::min(width - 1, static_cast<int>(centreX + radius + 1));
-    const int top = std::max(0, static_cast<int>(centreY - radius - 1));
-    const int bottom = std::min(height - 1, static_cast<int>(centreY + radius + 1));
-    for (int y = top; y <= bottom; ++y)
+    const uint32_t value = ToPixel(colour);
+    for (int y = std::max(0, static_cast<int>(area.top)); y < std::min(height, static_cast<int>(area.bottom)); ++y)
     {
-        for (int x = left; x <= right; ++x)
+        for (int x = std::max(0, static_cast<int>(area.left)); x < std::min(width, static_cast<int>(area.right)); ++x)
         {
-            const double distance = std::hypot(x + 0.5 - centreX, y + 0.5 - centreY);
-            const double coverage = std::clamp(radius + 0.5 - distance, 0.0, 1.0);
-            if (coverage <= 0)
-            {
-                continue;
-            }
-            uint32_t& pixel =
-                pixels.subspan((static_cast<size_t>(y) * static_cast<size_t>(width)) + static_cast<size_t>(x)).front();
-            pixel = ToPixel(Mix(FromPixel(pixel), colour, coverage));
+            pixels.subspan((static_cast<size_t>(y) * static_cast<size_t>(width)) + static_cast<size_t>(x)).front() =
+                value;
         }
     }
 }
@@ -163,7 +317,7 @@ struct Font
         }
     }
 
-    void Make(int height, int weight) noexcept
+    void Make(int height, int weight, std::wstring_view face) noexcept
     {
         if (Handle != nullptr && Height == height)
         {
@@ -171,8 +325,10 @@ struct Font
         }
         Reset();
         Height = height;
+        std::array<wchar_t, LF_FACESIZE> name{};
+        std::ranges::copy(face.substr(0, LF_FACESIZE - 1), name.begin());
         Handle = CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, name.data());
     }
 };
 } // namespace
@@ -182,11 +338,13 @@ struct Font
     const double shown = std::max(seconds, 0.0);
     SplashFrame frame;
     frame.Opacity = EaseOut(shown / kFadeIn);
-    frame.Reveal = EaseOut(shown / kRise);
-    frame.Spin = shown * kTurnsPerSecond;
+    frame.Rings = EaseInOut((shown - kRingsFrom) / kRingsFor);
+    frame.Bars = EaseOut((shown - kBarsFrom) / kBarsFor);
+    frame.Words = EaseOut((shown - kWordsFrom) / kWordsFor);
+    frame.Sweep = std::fmod(shown, kSweepEvery) / kSweepEvery;
     if (dismissed)
     {
-        const double leaving = std::clamp((shown - std::max(*dismissed, kLeastShown)) / kFadeOut, 0.0, 1.0);
+        const double leaving = std::clamp((shown - *dismissed) / kFadeOut, 0.0, 1.0);
         frame.Opacity *= 1 - (leaving * leaving);
         frame.Done = leaving >= 1;
     }
@@ -209,8 +367,10 @@ struct SplashScreen::State
     SplashFrame Frame;
     BYTE Alpha = 0;
     RECT Placed{};
+    std::wstring_view SansFace;
+    std::wstring_view MonoFace;
     Font Wordmark;
-    Font Small;
+    Font Mono;
 
     [[nodiscard]] double Elapsed() const noexcept
     {
@@ -224,14 +384,14 @@ struct SplashScreen::State
         return std::clamp(static_cast<double>(client.bottom) / 1080.0, 0.5, 2.5);
     }
 
-    // Where the wordmark, spinner and status go, centred in the window.
+    // Where the mark, wordmark, loading line and status go, centred in the window.
     [[gsl::suppress("type.1")]] [[nodiscard]] RECT Content() const noexcept
     {
         RECT client{};
         GetClientRect(Window, &client);
         const double scale = Scale();
-        const int width = std::min(static_cast<int>(client.right), static_cast<int>(760 * scale));
-        const int height = std::min(static_cast<int>(client.bottom), static_cast<int>(300 * scale));
+        const int width = std::min(static_cast<int>(client.right), static_cast<int>(640 * scale));
+        const int height = std::min(static_cast<int>(client.bottom), static_cast<int>(400 * scale));
         const int left = (client.right - width) / 2;
         const int top = (client.bottom - height) / 2;
         return {.left = left, .top = top, .right = left + width, .bottom = top + height};
@@ -355,50 +515,54 @@ struct SplashScreen::State
         DeleteDC(memory);
     }
 
-    // The wordmark ("Open" and "Era" in the accent), the spinner under it and the status under that.
+    // The mark, OPENERA under it, then the loading line and the status.
     [[gsl::suppress("type.1")]] void Draw(HDC memory, std::span<uint32_t> pixels, int width) noexcept
     {
         const double scale = Scale();
-        const double reveal = Frame.Reveal;
-        const int rise = static_cast<int>((1 - reveal) * 28 * scale);
-        Wordmark.Make(static_cast<int>(96 * scale), FW_SEMIBOLD);
-        Small.Make(static_cast<int>(22 * scale), FW_NORMAL);
+        const double words = Frame.Words;
+        const double radius = 58 * scale;
+        const double markWidth = (kMarkRight - kMarkLeft) * radius;
+        const double centreX = (width / 2.0) - (markWidth / 2) - (kMarkLeft * radius);
+        const double centreY = (40 * scale) + (kMarkHalfHeight * radius);
+        DrawMark(pixels, width, centreX, centreY, radius, Frame);
+
+        // OPENERA, tracked out like the site's wordmark.
+        const int rise = static_cast<int>((1 - words) * 10 * scale);
+        const int wordHeight = static_cast<int>(30 * scale);
+        const int tracking = static_cast<int>(std::lround(wordHeight * 0.12));
+        Wordmark.Make(wordHeight, FW_SEMIBOLD, SansFace);
         SetBkMode(memory, TRANSPARENT);
-
         HGDIOBJ previous = SelectObject(memory, Wordmark.Handle);
-        constexpr std::wstring_view kOpen = L"Open";
-        constexpr std::wstring_view kEra = L"Era";
-        SIZE open{};
-        SIZE era{};
-        GetTextExtentPoint32W(memory, kOpen.data(), static_cast<int>(kOpen.size()), &open);
-        GetTextExtentPoint32W(memory, kEra.data(), static_cast<int>(kEra.size()), &era);
-        const int wordTop = static_cast<int>(24 * scale) + rise;
-        const int wordLeft = (width - (open.cx + era.cx)) / 2;
-        SetTextColor(memory, ToColorRef(Mix(kBackground, kWordmark, reveal)));
-        TextOutW(memory, wordLeft, wordTop, kOpen.data(), static_cast<int>(kOpen.size()));
-        SetTextColor(memory, ToColorRef(Mix(kBackground, kAccent, reveal)));
-        TextOutW(memory, wordLeft + open.cx, wordTop, kEra.data(), static_cast<int>(kEra.size()));
+        constexpr std::wstring_view kName = L"OPENERA";
+        SetTextCharacterExtra(memory, tracking);
+        SIZE name{};
+        GetTextExtentPoint32W(memory, kName.data(), static_cast<int>(kName.size()), &name);
+        const int nameTop = static_cast<int>(centreY + (kMarkHalfHeight * radius) + (34 * scale)) + rise;
+        SetTextColor(memory, ToColorRef(Mix(kBackground, kForeground, words)));
+        TextOutW(memory, (width - (name.cx - tracking)) / 2, nameTop, kName.data(), static_cast<int>(kName.size()));
+        SetTextCharacterExtra(memory, 0);
 
-        // Dots around a ring, brightest at the head and fading behind it.
-        const double ringRadius = 22 * scale;
-        const double dotRadius = 3.6 * scale;
-        const double centreX = width / 2.0;
-        const double centreY = static_cast<double>(wordTop) + static_cast<double>(open.cy) + (44 * scale);
-        const double head = std::fmod(Frame.Spin, 1.0) * kDots;
-        for (int dot = 0; dot < kDots; ++dot)
-        {
-            const double angle = (2 * std::numbers::pi * dot / kDots) - (std::numbers::pi / 2);
-            const double behind = std::fmod(head - dot + kDots, static_cast<double>(kDots)) / kDots;
-            const double strength = 0.15 + (0.85 * (1 - behind) * (1 - behind));
-            FillDisc(pixels, width, centreX + (ringRadius * std::cos(angle)), centreY + (ringRadius * std::sin(angle)),
-                     dotRadius * (0.75 + (0.25 * (1 - behind))), Mix(kBackground, kAccent, strength * reveal));
-        }
+        // A thin line with a green segment running along it.
+        const int lineWidth = static_cast<int>(200 * scale);
+        const int lineHeight = std::max(1, static_cast<int>(std::lround(2 * scale)));
+        const int lineLeft = (width - lineWidth) / 2;
+        const int lineTop = nameTop + name.cy + static_cast<int>(26 * scale);
+        FillArea(pixels, width,
+                 {.left = lineLeft, .top = lineTop, .right = lineLeft + lineWidth, .bottom = lineTop + lineHeight},
+                 Mix(kBackground, kLine, words));
+        const double segment = 0.3 * lineWidth;
+        const double head = EaseInOut(Frame.Sweep) * (lineWidth + segment);
+        const int from = lineLeft + std::max(0, static_cast<int>(head - segment));
+        const int to = lineLeft + std::min(lineWidth, static_cast<int>(head));
+        FillArea(pixels, width, {.left = from, .top = lineTop, .right = to, .bottom = lineTop + lineHeight},
+                 Mix(kBackground, kAccent, words));
 
-        SelectObject(memory, Small.Handle);
+        Mono.Make(static_cast<int>(15 * scale), FW_NORMAL, MonoFace);
+        SelectObject(memory, Mono.Handle);
         SIZE status{};
         GetTextExtentPoint32W(memory, Status.data(), static_cast<int>(Status.size()), &status);
-        SetTextColor(memory, ToColorRef(Mix(kBackground, kDim, reveal)));
-        TextOutW(memory, (width - status.cx) / 2, static_cast<int>(centreY + ringRadius + (30 * scale)), Status.data(),
+        SetTextColor(memory, ToColorRef(Mix(kBackground, kMuted, words)));
+        TextOutW(memory, (width - status.cx) / 2, lineTop + lineHeight + static_cast<int>(20 * scale), Status.data(),
                  static_cast<int>(Status.size()));
         SelectObject(memory, previous);
     }
@@ -409,10 +573,10 @@ struct SplashScreen::State
         RECT client{};
         GetClientRect(Window, &client);
         const double scale = Scale();
-        Small.Make(static_cast<int>(22 * scale), FW_NORMAL);
-        HGDIOBJ previous = SelectObject(target, Small.Handle);
+        Mono.Make(static_cast<int>(15 * scale), FW_NORMAL, MonoFace);
+        HGDIOBJ previous = SelectObject(target, Mono.Handle);
         SetBkMode(target, TRANSPARENT);
-        SetTextColor(target, ToColorRef(Mix(kBackground, kDim, 0.6)));
+        SetTextColor(target, ToColorRef(kFaint));
         const int margin = static_cast<int>(24 * scale);
         RECT corner{.left = 0, .top = 0, .right = client.right - margin, .bottom = client.bottom - margin};
         DrawTextW(target, Version.data(), static_cast<int>(Version.size()), &corner,
@@ -463,6 +627,8 @@ struct SplashScreen::State
 
     void Run() noexcept
     {
+        SansFace = FontFace(L"IBM Plex Sans", L"Segoe UI");
+        MonoFace = FontFace(L"IBM Plex Mono", L"Consolas");
         HINSTANCE instance = GetModuleHandleW(nullptr);
         HBRUSH background = CreateSolidBrush(ToColorRef(kBackground));
         WNDCLASSEXW windowClass{};

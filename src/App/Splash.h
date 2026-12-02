@@ -6,21 +6,22 @@
 
 namespace OpenEra::App
 {
-// How the splash looks `seconds` after it appeared, and `dismissed` seconds after it if it's leaving
-// (it stays at least a moment either way).
+// How the splash looks `seconds` after it appeared, and `dismissed` seconds after it if it's leaving.
 struct SplashFrame
 {
     double Opacity = 0; // Of the whole splash: fades in, and out once dismissed.
-    double Reveal = 0;  // Of the wordmark and text, which rise into place as they fade in.
-    double Spin = 0;    // Turns of the spinner so far.
+    double Rings = 0;   // How much of the mark's two rings has been drawn.
+    double Bars = 0;    // How much of the mark's E, traced out of the rings, has been drawn.
+    double Words = 0;   // Of the wordmark, loading line and status, which rise into place as they fade in.
+    double Sweep = 0;   // Where the loading line's moving segment is, 0 to 1 and round again.
     bool Done = false;  // Faded out.
 };
 [[nodiscard]] SplashFrame SplashFrameAt(double seconds, std::optional<double> dismissed) noexcept;
 
-// An animated OpenEra splash over a console title's window while it starts: the wordmark, a spinner and
-// `status`. It appears once the title shows its first window, covers that window's client area and lets
-// clicks through, and fades out once OpenEra presents the title's first frame. Runs on its own thread;
-// destroying it closes the splash at once.
+// An animated OpenEra splash over a console title's window while it starts: the OpenEra mark drawing
+// itself in, the wordmark, a loading line and `status`. It appears once the title shows its first window,
+// covers that window's client area and lets clicks through, and fades out as soon as OpenEra presents the
+// title's first frame. Runs on its own thread; destroying it closes the splash at once.
 class SplashScreen
 {
 public:
