@@ -204,6 +204,74 @@ namespace
 }
 } // namespace
 
+namespace
+{
+// OPENERA_CRASH_DUMP: memory to show when a title crashes, for working out what it was missing. A comma-separated
+// list of `address[>offset...][:bytes]`, in hex: each `>offset` reads the pointer at the address so far and adds
+// the offset. 32 bytes unless given. Unreadable memory is said so, not read.
+std::vector<std::string> MemoryDumps()
+{
+    std::vector<std::string> lines;
+    constexpr DWORD kLongest = 1024;
+    std::array<char, kLongest> value{};
+    const DWORD length = GetEnvironmentVariableA("OPENERA_CRASH_DUMP", value.data(), kLongest);
+    if (length == 0 || length >= value.size())
+    {
+        return lines;
+    }
+    const auto read = [](uint64_t address, std::span<uint8_t> out) noexcept
+    {
+        SIZE_T done = 0;
+        return ReadProcessMemory(GetCurrentProcess(), std::bit_cast<const void*>(address), out.data(), out.size(),
+                                 &done) != FALSE &&
+               done == out.size();
+    };
+    std::string_view rest(value.data(), length);
+    while (!rest.empty())
+    {
+        const size_t comma = rest.find(',');
+        std::string entry(rest.substr(0, comma));
+        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        uint64_t bytes = 32;
+        std::string chain = entry;
+        if (const size_t colon = chain.find(':'); colon != std::string::npos)
+        {
+            bytes = std::min<uint64_t>(std::stoull(chain.substr(colon + 1), nullptr, 16), 512);
+            chain.resize(colon);
+        }
+        size_t at = chain.find('>');
+        uint64_t address = std::stoull(chain.substr(0, at), nullptr, 16);
+        bool readable = true;
+        while (at != std::string::npos && readable)
+        {
+            const size_t next = chain.find('>', at + 1);
+            std::array<uint8_t, sizeof(uint64_t)> pointer{};
+            readable = read(address, pointer);
+            address = std::bit_cast<uint64_t>(pointer) + std::stoull(chain.substr(at + 1, next - at - 1), nullptr, 16);
+            at = next;
+        }
+        if (!readable)
+        {
+            lines.push_back(std::format("{}: a pointer on the way isn't readable", entry));
+            continue;
+        }
+        std::vector<uint8_t> memory(bytes);
+        if (!read(address, memory))
+        {
+            lines.push_back(std::format("{} ({:#x}): not readable", entry, address));
+            continue;
+        }
+        std::string hex;
+        for (const uint8_t byte : memory)
+        {
+            hex += std::format("{:02x} ", byte);
+        }
+        lines.push_back(std::format("{} ({:#x}): {}", entry, address, hex));
+    }
+    return lines;
+}
+} // namespace
+
 // Logger calls don't throw; only their format strings are declared as possibly throwing.
 [[gsl::suppress("f.6")]] long FilterUnhandledException(void* exception) noexcept
 {
@@ -230,6 +298,10 @@ namespace
                     {
                         log->Error("Crash: return addresses on the stack, innermost first: {}", callers);
                     }
+                }
+                for (const auto& line : MemoryDumps())
+                {
+                    log->Error("Crash: {}", line);
                 }
             }
         }
