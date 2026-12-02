@@ -35,6 +35,8 @@ add_library(OpenEraKernel STATIC
     GameRuntimeShims.cpp
     GameInputShims.h
     GameInputShims.cpp
+    AudioShims.h
+    AudioShims.cpp
     StorageShims.h
     StorageShims.cpp
     Recording.h

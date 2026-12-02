@@ -103,16 +103,16 @@
         {
           "name": "AcpHal",
           "functions": {
-            "ApuCreateHeap": "missing",
+            "ApuCreateHeap": "implemented",
             "ApuHeapGetState": "missing",
-            "ApuAlloc": "missing",
-            "ApuMapVirtualAddress": "missing",
-            "ApuMapApuAddress": "missing",
-            "ApuIsVirtualAddressValid": "missing",
+            "ApuAlloc": "implemented",
+            "ApuMapVirtualAddress": "implemented",
+            "ApuMapApuAddress": "implemented",
+            "ApuIsVirtualAddressValid": "implemented",
             "AcpHalAllocateShapeContexts": "missing",
             "AcpHalCreate": "missing",
             "AcpHalReleaseShapeContexts": "missing",
-            "ApuFree": "missing"
+            "ApuFree": "implemented"
           },
           "sources": {
             "ApuCreateHeap": ["#104", "#147", "#156", "#162", "#166"],
