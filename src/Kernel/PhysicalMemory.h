@@ -22,6 +22,9 @@ namespace OpenEra::Kernel
 //   view of the frame into it; unmapping puts the placeholder back.
 // - Views keep their section's pages alive, so freeing pages while they're mapped doesn't unmap them.
 // - Each section also has a view of its own, which the GPU opens, so what's mapped is GPU-visible (GpuObserver).
+// - A title's own graphics placeholder (AddGraphicsPlaceholder) gets a section of its own, as large as it. A
+//   page mapped there that isn't mapped anywhere else moves into that section, at its offset in the
+//   placeholder, so pages mapped there are one range for the GPU whatever their numbers.
 // Thread-safe.
 class PhysicalMemory
 {
@@ -80,6 +83,8 @@ public:
     bool MapScatter(std::span<void* const> addresses, std::span<const uint64_t> pages);
     // VirtualFree(MEM_RELEASE) of a reservation: unmaps what's mapped and frees the address space.
     bool Release(void* reservation);
+    // A placeholder the title reserved for graphics memory, to split and map pages into itself.
+    void AddGraphicsPlaceholder(void* base, uint64_t size);
 
     [[nodiscard]] uint64_t AllocatedPages() const;
     [[nodiscard]] size_t SectionCount() const;
@@ -87,6 +92,14 @@ public:
 private:
     struct Section;
     struct Region;
+    struct Span;
+    // Where a page's memory is: its section's, or a span's it moved to.
+    struct Backing
+    {
+        void* Handle = nullptr;
+        uint64_t Offset = 0;
+        void* View = nullptr; // At the page, in a view of the whole section; null if there's none.
+    };
 
     Section* NewSection(uint64_t pages);
     Section* SectionOf(uint64_t page) const;
@@ -94,7 +107,14 @@ private:
     static std::optional<uint64_t> PageOf(uint64_t number) noexcept;
     static void Zero(Section& section, uint64_t first, uint64_t count) noexcept;
     bool MapEntry(Region& region, uint64_t entry, uint64_t number);
-    void UnmapEntry(Region& region, uint64_t entry) const noexcept;
+    void UnmapEntry(Region& region, uint64_t entry);
+    [[nodiscard]] std::optional<Backing> BackingOf(uint64_t page) const;
+    Span* SpanOf(uint64_t address) const;
+    // Moves `count` pages from `page` into `span` at `slot`, if none is mapped anywhere.
+    void Gather(Span& span, uint64_t slot, uint64_t page, uint64_t count);
+    void MoveHome(uint64_t page);
+    void DropSpan(uint64_t base);
+    void DropFreedSpans();
     void RemoveSection(const Section& section) const noexcept;
     Region* RegionOf(uint64_t address) const;
     // The reservation at `address`, taking in a placeholder the title made and split itself.
@@ -103,6 +123,9 @@ private:
     mutable std::mutex m_mutex;
     std::map<uint64_t, std::unique_ptr<Section>> m_sections; // By first page number.
     std::map<uint64_t, std::unique_ptr<Region>> m_regions;   // By base address.
+    std::map<uint64_t, std::unique_ptr<Span>> m_spans;       // By base address.
+    std::map<uint64_t, uint64_t> m_moved;                    // Page to the span slot it's in, as base + offset.
+    std::map<uint64_t, uint32_t> m_mappings;                 // How many times each mapped page is.
     uint64_t m_nextPage = 0x1000;
     uint64_t m_allocated = 0;
     GpuObserver m_observer;
