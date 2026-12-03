@@ -81,6 +81,16 @@ struct PhysicalMemory::Section
     uint64_t HighWater = 0;
 };
 
+struct PhysicalMemory::Span
+{
+    uint64_t Base = 0;
+    uint64_t Size = 0;
+    // Made the first time a page moves in.
+    UniqueHandle Handle;
+    UniqueView View;
+    std::vector<uint64_t> Slots; // The page in each slot, or 0.
+};
+
 struct PhysicalMemory::Region
 {
     uint64_t Base = 0;
@@ -111,6 +121,10 @@ PhysicalMemory::PhysicalMemory() = default;
             Release(std::bit_cast<void*>(m_regions.begin()->first));
         }
         const std::scoped_lock lock(m_mutex);
+        while (!m_spans.empty())
+        {
+            DropSpan(m_spans.begin()->first);
+        }
         for (const auto& [first, section] : m_sections)
         {
             RemoveSection(*section);
@@ -175,16 +189,22 @@ void PhysicalMemory::SetGpuObserver(const GpuObserver& observer)
             m_observer.SectionAdded(section->View.get(), section->Pages * kPageBytes);
         }
     }
+    for (const auto& [base, span] : m_spans)
+    {
+        if (m_observer.SectionAdded != nullptr && span->View)
+        {
+            m_observer.SectionAdded(span->View.get(), span->Size);
+        }
+    }
     for (const auto& [base, region] : m_regions)
     {
         for (uint64_t entry = 0; entry < region->Entries.size() && m_observer.Mapped != nullptr; ++entry)
         {
-            const Section* const section =
-                region->Entries.at(entry) == EntryState::Mapped ? SectionOf(region->Pages.at(entry)) : nullptr;
-            if (section != nullptr && section->View)
+            const auto backing =
+                region->Entries.at(entry) == EntryState::Mapped ? BackingOf(region->Pages.at(entry)) : std::nullopt;
+            if (backing && backing->View != nullptr)
             {
-                m_observer.Mapped(base + (entry * region->EntryBytes), region->EntryBytes,
-                                  At(section->View.get(), (region->Pages.at(entry) - section->First) * kPageBytes));
+                m_observer.Mapped(base + (entry * region->EntryBytes), region->EntryBytes, backing->View);
             }
         }
     }
@@ -287,6 +307,15 @@ bool PhysicalMemory::Free(std::span<const uint64_t> pages)
             continue;
         }
         --m_allocated;
+        // A freed page's memory in a span is free for others.
+        if (const auto moved = m_moved.find(*page); moved != m_moved.end())
+        {
+            if (Span* const span = SpanOf(moved->second))
+            {
+                span->Slots.at((moved->second - span->Base) / kPageBytes) = 0;
+            }
+            m_moved.erase(moved);
+        }
     }
     // Empty sections go, but one is kept for the next allocation. Mapped views keep their pages alive.
     bool spare = false;
@@ -418,11 +447,19 @@ bool PhysicalMemory::Owns(const void* address) const
     return RegionOf(std::bit_cast<uint64_t>(address)) != nullptr;
 }
 
-void PhysicalMemory::UnmapEntry(Region& region, uint64_t entry) const noexcept
+void PhysicalMemory::UnmapEntry(Region& region, uint64_t entry)
 {
     if (region.Entries.at(entry) == EntryState::Mapped)
     {
         const uint64_t address = region.Base + (entry * region.EntryBytes);
+        for (uint64_t page = 0; page < region.EntryBytes / kPageBytes; ++page)
+        {
+            if (const auto mapped = m_mappings.find(region.Pages.at(entry) + page);
+                mapped != m_mappings.end() && --mapped->second == 0)
+            {
+                m_mappings.erase(mapped);
+            }
+        }
         if (m_observer.Mapped != nullptr)
         {
             m_observer.Mapped(address, region.EntryBytes, nullptr);
@@ -458,9 +495,40 @@ bool PhysicalMemory::MapEntry(Region& region, uint64_t entry, uint64_t number)
         }
         region.Entries.at(entry) = EntryState::Placeholder;
     }
-    const void* const view = Api().MapViewOfFile3(
-        section->Handle.get(), GetCurrentProcess(), address, (page - section->First) * kPageBytes, region.EntryBytes,
-        MEM_REPLACE_PLACEHOLDER, region.ReadOnly ? PAGE_READONLY : PAGE_READWRITE, nullptr, 0);
+    if (Span* const span = SpanOf(std::bit_cast<uint64_t>(address)))
+    {
+        Gather(*span, (std::bit_cast<uint64_t>(address) - span->Base) / kPageBytes, page, pages);
+    }
+    // An entry's pages must be one run, wherever they are: pages moved but not mapped go back.
+    const auto inOneRun = [this, page, pages]
+    {
+        const auto first = BackingOf(page);
+        for (uint64_t index = 1; first && index < pages; ++index)
+        {
+            const auto next = BackingOf(page + index);
+            if (!next || next->Handle != first->Handle || next->Offset != first->Offset + (index * kPageBytes))
+            {
+                return false;
+            }
+        }
+        return first.has_value();
+    };
+    for (uint64_t index = 0; index < pages && !inOneRun(); ++index)
+    {
+        if (m_moved.contains(page + index) && !m_mappings.contains(page + index))
+        {
+            MoveHome(page + index);
+        }
+    }
+    const auto backing = BackingOf(page);
+    if (!backing || !inOneRun())
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const void* const view =
+        Api().MapViewOfFile3(backing->Handle, GetCurrentProcess(), address, backing->Offset, region.EntryBytes,
+                             MEM_REPLACE_PLACEHOLDER, region.ReadOnly ? PAGE_READONLY : PAGE_READWRITE, nullptr, 0);
     if (view == nullptr)
     {
         return false;
@@ -468,12 +536,189 @@ bool PhysicalMemory::MapEntry(Region& region, uint64_t entry, uint64_t number)
     region.Entries.at(entry) = EntryState::Mapped;
     region.Pages.resize(region.Entries.size());
     region.Pages.at(entry) = page;
-    if (m_observer.Mapped != nullptr && section->View)
+    for (uint64_t index = 0; index < pages; ++index)
     {
-        m_observer.Mapped(std::bit_cast<uint64_t>(address), region.EntryBytes,
-                          At(section->View.get(), (page - section->First) * kPageBytes));
+        ++m_mappings[page + index];
+    }
+    if (m_observer.Mapped != nullptr && backing->View != nullptr)
+    {
+        m_observer.Mapped(std::bit_cast<uint64_t>(address), region.EntryBytes, backing->View);
     }
     return true;
+}
+
+std::optional<PhysicalMemory::Backing> PhysicalMemory::BackingOf(uint64_t page) const
+{
+    if (const auto moved = m_moved.find(page); moved != m_moved.end())
+    {
+        const Span* const span = SpanOf(moved->second);
+        if (span == nullptr)
+        {
+            return std::nullopt;
+        }
+        const uint64_t offset = moved->second - span->Base;
+        return Backing{.Handle = span->Handle.get(), .Offset = offset, .View = At(span->View.get(), offset)};
+    }
+    const Section* const section = SectionOf(page);
+    if (section == nullptr)
+    {
+        return std::nullopt;
+    }
+    const uint64_t offset = (page - section->First) * kPageBytes;
+    return Backing{.Handle = section->Handle.get(),
+                   .Offset = offset,
+                   .View = section->View ? At(section->View.get(), offset) : nullptr};
+}
+
+PhysicalMemory::Span* PhysicalMemory::SpanOf(uint64_t address) const
+{
+    const auto found = m_spans.upper_bound(address);
+    if (found == m_spans.begin())
+    {
+        return nullptr;
+    }
+    Span* const span = std::prev(found)->second.get();
+    return address - span->Base < span->Size ? span : nullptr;
+}
+
+void PhysicalMemory::AddGraphicsPlaceholder(void* base, uint64_t size)
+{
+    const auto at = std::bit_cast<uint64_t>(base);
+    if (base == nullptr || size == 0 || at % kPageBytes != 0 || size % kPageBytes != 0)
+    {
+        return;
+    }
+    const std::scoped_lock lock(m_mutex);
+    DropFreedSpans();
+    auto span = std::make_unique<Span>();
+    span->Base = at;
+    span->Size = size;
+    span->Slots.assign(size / kPageBytes, 0);
+    m_spans.insert_or_assign(at, std::move(span));
+}
+
+// Moves the run only if none of its pages is mapped: a mapped page's memory can't move under it. Pages that were in
+// the slots go back to their sections.
+void PhysicalMemory::Gather(Span& span, uint64_t slot, uint64_t page, uint64_t count)
+{
+    if (slot + count > span.Slots.size())
+    {
+        return;
+    }
+    for (uint64_t index = 0; index < count; ++index)
+    {
+        const uint64_t occupant = span.Slots.at(slot + index);
+        const auto backing = BackingOf(page + index);
+        if (m_mappings.contains(page + index) || (occupant != 0 && m_mappings.contains(occupant)) || !backing ||
+            backing->View == nullptr)
+        {
+            return;
+        }
+    }
+    if (!span.View)
+    {
+        const auto halves = std::bit_cast<std::array<DWORD, 2>>(span.Size);
+        UniqueHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
+                                               halves.back(), halves.front(), nullptr));
+        UniqueView view(handle ? MapViewOfFile(handle.get(), FILE_MAP_WRITE, 0, 0, span.Size) : nullptr);
+        if (!view)
+        {
+            return;
+        }
+        span.Handle = std::move(handle);
+        span.View = std::move(view);
+        if (m_observer.SectionAdded != nullptr)
+        {
+            m_observer.SectionAdded(span.View.get(), span.Size);
+        }
+    }
+    for (uint64_t index = 0; index < count; ++index)
+    {
+        const uint64_t moving = page + index;
+        const uint64_t occupant = span.Slots.at(slot + index);
+        if (occupant == moving)
+        {
+            continue;
+        }
+        if (occupant != 0)
+        {
+            MoveHome(occupant);
+        }
+        const uint64_t offset = (slot + index) * kPageBytes;
+        std::memcpy(At(span.View.get(), offset), BackingOf(moving).value_or(Backing{}).View, kPageBytes);
+        if (const auto moved = m_moved.find(moving); moved != m_moved.end())
+        {
+            if (Span* const from = SpanOf(moved->second))
+            {
+                from->Slots.at((moved->second - from->Base) / kPageBytes) = 0;
+            }
+        }
+        span.Slots.at(slot + index) = moving;
+        m_moved.insert_or_assign(moving, span.Base + offset);
+    }
+}
+
+// Back to its section, with what it holds.
+void PhysicalMemory::MoveHome(uint64_t page)
+{
+    const auto moved = m_moved.find(page);
+    if (moved == m_moved.end())
+    {
+        return;
+    }
+    Span* const span = SpanOf(moved->second);
+    const Section* const section = SectionOf(page);
+    if (span != nullptr)
+    {
+        const uint64_t offset = moved->second - span->Base;
+        if (section != nullptr && section->View)
+        {
+            std::memcpy(At(section->View.get(), (page - section->First) * kPageBytes), At(span->View.get(), offset),
+                        kPageBytes);
+        }
+        span->Slots.at(offset / kPageBytes) = 0;
+    }
+    m_moved.erase(moved);
+}
+
+void PhysicalMemory::DropSpan(uint64_t base)
+{
+    const auto found = m_spans.find(base);
+    if (found == m_spans.end())
+    {
+        return;
+    }
+    for (const uint64_t page : std::vector<uint64_t>(found->second->Slots))
+    {
+        if (page != 0)
+        {
+            MoveHome(page);
+        }
+    }
+    if (m_observer.SectionRemoved != nullptr && found->second->View)
+    {
+        m_observer.SectionRemoved(found->second->View.get());
+    }
+    m_spans.erase(found);
+}
+
+// Spans whose placeholder the title has freed all of.
+void PhysicalMemory::DropFreedSpans()
+{
+    std::vector<uint64_t> freed;
+    for (const auto& [base, span] : m_spans)
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(std::bit_cast<void*>(base), &info, sizeof(info)) != 0 && info.State == MEM_FREE &&
+            std::bit_cast<uint64_t>(info.BaseAddress) + info.RegionSize >= base + span->Size)
+        {
+            freed.push_back(base);
+        }
+    }
+    for (const uint64_t base : freed)
+    {
+        DropSpan(base);
+    }
 }
 
 bool PhysicalMemory::Map(void* address, uint64_t count, std::span<const uint64_t> pages)
@@ -492,7 +737,8 @@ bool PhysicalMemory::Map(void* address, uint64_t count, std::span<const uint64_t
     for (uint64_t index = 0; index < count; ++index)
     {
         UnmapEntry(*region, first + index);
-        if (!pages.empty() && !MapEntry(*region, first + index, pages.subspan(index).front()))
+        if (!pages.empty() && pages.subspan(index).front() != 0 &&
+            !MapEntry(*region, first + index, pages.subspan(index).front()))
         {
             return false;
         }
@@ -519,7 +765,7 @@ bool PhysicalMemory::MapScatter(std::span<void* const> addresses, std::span<cons
         }
         const uint64_t entry = (at - region->Base) / region->EntryBytes;
         UnmapEntry(*region, entry);
-        if (!MapEntry(*region, entry, pages.subspan(index).front()))
+        if (pages.subspan(index).front() != 0 && !MapEntry(*region, entry, pages.subspan(index).front()))
         {
             return false;
         }
@@ -554,6 +800,7 @@ bool PhysicalMemory::Release(void* reservation)
         at = next;
     }
     m_regions.erase(found);
+    DropFreedSpans();
     return true;
 }
 
