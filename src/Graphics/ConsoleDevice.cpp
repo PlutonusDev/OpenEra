@@ -27,6 +27,7 @@
 #include "Core/Logger.h"
 #include "Graphics/DeviceDiagnostics.h"
 #include "Graphics/DxgiFactory.h"
+#include "Graphics/DxilContainer.h"
 #include "Graphics/ShaderCache.h"
 #include "Graphics/ShaderTranslator.h"
 #include "Graphics/UnifiedMemory.h"
@@ -150,6 +151,14 @@ struct DescriptorRange
     uint64_t Desktop = 0;
     // The desktop heap may be smaller (a capped view heap); handles past it have no desktop place.
     uint64_t DesktopBytes = 0;
+    uint64_t Increment = 0;
+};
+
+struct DesktopDescriptor
+{
+    uint64_t Handle = 0;
+    // Not a whole number of increments into its heap: the title stepped by sizes of its own.
+    bool OffIncrement = false;
 };
 
 class DescriptorRanges
@@ -182,7 +191,7 @@ public:
     }
 
     // The desktop handle for a title one: unchanged outside title ranges, 0 past the desktop heap.
-    uint64_t ToDesktop(uint64_t handle) noexcept
+    DesktopDescriptor ToDesktop(uint64_t handle) noexcept
     {
         const std::scoped_lock lock(m_lock);
         for (const DescriptorRange& range : m_ranges)
@@ -190,10 +199,11 @@ public:
             if (handle >= range.Title && handle - range.Title < range.TitleBytes)
             {
                 const uint64_t offset = handle - range.Title;
-                return offset < range.DesktopBytes ? range.Desktop + offset : 0;
+                return {.Handle = offset < range.DesktopBytes ? range.Desktop + offset : 0,
+                        .OffIncrement = range.Increment != 0 && offset % range.Increment != 0};
             }
         }
-        return handle;
+        return {.Handle = handle};
     }
 
 private:
@@ -331,13 +341,21 @@ struct StandIn
 std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> DesktopHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
                                                          std::string_view method) noexcept
 {
-    const uint64_t desktop = DescriptorRanges::Instance().ToDesktop(handle.ptr);
-    if (desktop == 0 && handle.ptr != 0)
+    const DesktopDescriptor desktop = DescriptorRanges::Instance().ToDesktop(handle.ptr);
+    if (desktop.OffIncrement)
+    {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true))
+        {
+            Record(method, "descriptor handle between the desktop's increments; the title assumed its own sizes");
+        }
+    }
+    if (desktop.Handle == 0 && handle.ptr != 0)
     {
         Record(method, "descriptor past the desktop heap");
         return std::nullopt;
     }
-    return D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = desktop};
+    return D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = desktop.Handle};
 }
 
 // The state a title last gave a desktop resource: when it was made, or by a barrier of its own (list slot 26).
@@ -1228,7 +1246,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateFence(const StandIn* self, UINT64 initialV
     const DescriptorRange range{.Title = std::bit_cast<uint64_t>(title),
                                 .TitleBytes = bytes,
                                 .Desktop = desktop->GetCPUDescriptorHandleForHeapStart().ptr,
-                                .DesktopBytes = increment * desktop->GetDesc().NumDescriptors};
+                                .DesktopBytes = increment * desktop->GetDesc().NumDescriptors,
+                                .Increment = increment};
     if (!DescriptorRanges::Instance().Add(range))
     {
         Kernel::FreeThroughTitle(title, kDescriptorHeapAllocation);
@@ -1300,11 +1319,27 @@ HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self, const 
 
 // device slot 15: GetDescriptorHandleIncrementSize. Observed at the known call with argument 2
 // (D3D12_DESCRIPTOR_HEAP_TYPE_RTV), the same as the desktop slot. Returns a UINT, not an HRESULT.
+// The console's views take 32 bytes and its samplers 16; a desktop GPU's may differ. Titles that ask step
+// their handles by the desktop's sizes, and heaps in title memory are laid out at those (PlaceInTitleMemory).
 [[gsl::suppress("f.6")]] UINT STDMETHODCALLTYPE
 DeviceGetDescriptorHandleIncrementSize(const StandIn* self, D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
 {
     auto* const device = InnerAs<ID3D12Device>(self);
-    return device == nullptr ? 0 : device->GetDescriptorHandleIncrementSize(type);
+    const UINT increment = device == nullptr ? 0 : device->GetDescriptorHandleIncrementSize(type);
+    static std::array<std::atomic<bool>, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES> asked{};
+    const auto index = static_cast<size_t>(type);
+    if (index < asked.size() && !asked.at(index).exchange(true))
+    {
+        try
+        {
+            Record(std::format("device::GetDescriptorHandleIncrementSize type {}", index),
+                   std::format("the desktop's {} bytes", increment));
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+    }
+    return increment;
 }
 
 // device slot 27: CreateCommittedResource. Observed for the back buffers as (heap properties,
@@ -1838,6 +1873,75 @@ DeviceCreateShaderResourceViewAtAddress(const StandIn* self, const D3D12_RESOURC
     device->CreateShaderResourceView(range->Buffer.Get(), &desc, *desktop);
 }
 
+// Console root signatures carry flags in the top byte (0x01000000 and 0x02000000 observed, in a retail title's
+// version 1.2 signatures) that the desktop refuses.
+constexpr uint32_t kConsoleRootSignatureFlags = 0xFF00'0000;
+
+// A root signature container with the console-only flags cleared from its RTS0 part, and the flags it had; nothing
+// if it carries none. The part starts with its version, parameter count and offset, sampler count and offset, then
+// its flags.
+std::optional<std::pair<std::vector<std::byte>, uint32_t>> ClearConsoleRootFlags(std::span<const std::byte> container)
+{
+    constexpr uint32_t kRootSignaturePart = FourCc('R', 'T', 'S', '0');
+    constexpr size_t kFlagsOffset = 20;
+    auto parts = ReadContainer(container);
+    if (!parts)
+    {
+        return std::nullopt;
+    }
+    std::vector<std::byte> signature;
+    uint32_t console = 0;
+    for (ContainerPart& part : *parts)
+    {
+        if (part.FourCc != kRootSignaturePart || part.Data.size() < kFlagsOffset + sizeof(uint32_t))
+        {
+            continue;
+        }
+        signature.assign(part.Data.begin(), part.Data.end());
+        const std::span<std::byte> flags = std::span(signature).subspan(kFlagsOffset, sizeof(uint32_t));
+        uint32_t value = 0;
+        std::memcpy(&value, flags.data(), sizeof(value));
+        console = value & kConsoleRootSignatureFlags;
+        value &= ~kConsoleRootSignatureFlags;
+        std::memcpy(flags.data(), &value, sizeof(value));
+        part.Data = signature;
+        break;
+    }
+    if (console == 0)
+    {
+        return std::nullopt;
+    }
+    return std::pair{WriteContainer(*parts), console};
+}
+
+// After the desktop refused a root signature container (`refused`), retries `use` with its console-only flags
+// cleared, recording them. Formatting the notes may throw; it's caught.
+template <typename Use>
+[[gsl::suppress("f.6")]] HRESULT WithoutConsoleRootFlags(const void* blob, SIZE_T size, std::string_view method,
+                                                         HRESULT refused, Use use) noexcept
+{
+    if (blob == nullptr || size == 0)
+    {
+        return refused;
+    }
+    try
+    {
+        const auto cleared = ClearConsoleRootFlags(std::span(static_cast<const std::byte*>(blob), size));
+        if (!cleared)
+        {
+            return refused;
+        }
+        const HRESULT result = use(std::span<const std::byte>(cleared->first));
+        Record(std::format("{} flags {:#x}", method, cleared->second),
+               SUCCEEDED(result) ? "console-only; dropped" : "console-only; dropped, still refused");
+        return result;
+    }
+    catch (...)
+    {
+        return refused;
+    }
+}
+
 // device slot 16: CreateRootSignature. Observed as (0, a blob starting "DXBC", its size, riid, out):
 // the desktop slot. The blob is the title's own compiled root signature.
 HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT nodeMask, const void* blob, SIZE_T size,
@@ -1852,7 +1956,18 @@ HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT no
     return CreateChild<ID3D12RootSignature>(
         Kind::RootSignature, riid, signature, "device::CreateRootSignature",
         [&](ComPtr<ID3D12RootSignature>& created) noexcept
-        { return device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created)); });
+        {
+            const HRESULT result = device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created));
+            return FAILED(result)
+                       ? WithoutConsoleRootFlags(blob, size, "device::CreateRootSignature", result,
+                                                 [&](std::span<const std::byte> desktop) noexcept
+                                                 {
+                                                     return device->CreateRootSignature(nodeMask, desktop.data(),
+                                                                                        desktop.size(),
+                                                                                        IID_PPV_ARGS(&created));
+                                                 })
+                       : result;
+        });
 }
 
 // A shader's bytes.
@@ -4187,9 +4302,8 @@ D3D12_ROOT_SIGNATURE_FLAGS& RootSignatureFlags(D3D12_VERSIONED_ROOT_SIGNATURE_DE
     }
 }
 
-// The desktop export of the same name, which the console one shares. Console root signatures carry flags in
-// the top byte (0x01000000 and 0x02000000 observed, in a retail title's version 1.2 signatures) that the
-// desktop refuses; they're dropped. Formatting the notes may throw; it's caught.
+// The desktop export of the same name, which the console one shares. Console-only flags are dropped. Formatting
+// the notes may throw; it's caught.
 [[gsl::suppress("f.6")]] HRESULT WINAPI D3D12SerializeVersionedRootSignatureShim(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc, ID3DBlob** blob, ID3DBlob** error) noexcept
 {
@@ -4197,11 +4311,10 @@ D3D12_ROOT_SIGNATURE_FLAGS& RootSignatureFlags(D3D12_VERSIONED_ROOT_SIGNATURE_DE
     {
         return D3D12SerializeVersionedRootSignature(desc, blob, error);
     }
-    constexpr uint32_t kConsoleFlags = 0xFF00'0000;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC desktop = *desc;
     D3D12_ROOT_SIGNATURE_FLAGS& flags = RootSignatureFlags(desktop);
-    const uint32_t console = static_cast<uint32_t>(flags) & kConsoleFlags;
-    flags &= static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(~kConsoleFlags);
+    const uint32_t console = static_cast<uint32_t>(flags) & kConsoleRootSignatureFlags;
+    flags &= static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(~kConsoleRootSignatureFlags);
     ComPtr<ID3DBlob> message;
     const HRESULT result = D3D12SerializeVersionedRootSignature(&desktop, blob, message.GetAddressOf());
     try
@@ -4231,6 +4344,28 @@ D3D12_ROOT_SIGNATURE_FLAGS& RootSignatureFlags(D3D12_VERSIONED_ROOT_SIGNATURE_DE
     }
     return result;
 }
+// The desktop exports of the same names, which the console ones share: D3D12CreateRootSignatureDeserializer and
+// D3D12CreateVersionedRootSignatureDeserializer. The desktop reads console-only flags back as they are.
+template <auto Create>
+[[gsl::suppress("f.6")]] HRESULT WINAPI CreateDeserializerShim(LPCVOID blob, SIZE_T size, REFIID riid,
+                                                               void** deserializer) noexcept
+{
+    constexpr std::string_view kName = Create == &D3D12CreateRootSignatureDeserializer
+                                           ? "D3D12CreateRootSignatureDeserializer"
+                                           : "D3D12CreateVersionedRootSignatureDeserializer";
+    const HRESULT result = Create(blob, size, riid, deserializer);
+    if (FAILED(result))
+    {
+        try
+        {
+            Record(kName, std::format("{:#x} from the desktop", std::bit_cast<uint32_t>(result)));
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+    }
+    return result;
+}
 } // namespace
 
 uint64_t PresentedFrames() noexcept
@@ -4245,6 +4380,10 @@ bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* s
     return module.Export("D3D12XboxCreateDevice", Kernel::ToShimProc(&D3D12XboxCreateDeviceShim)) &&
            module.Export("D3D12ConfigureVirtualMemoryX", Kernel::ToShimProc(&D3D12ConfigureVirtualMemoryXShim)) &&
            module.Export("D3D12SerializeVersionedRootSignature",
-                         Kernel::ToShimProc(&D3D12SerializeVersionedRootSignatureShim));
+                         Kernel::ToShimProc(&D3D12SerializeVersionedRootSignatureShim)) &&
+           module.Export("D3D12CreateRootSignatureDeserializer",
+                         Kernel::ToShimProc(&CreateDeserializerShim<&D3D12CreateRootSignatureDeserializer>)) &&
+           module.Export("D3D12CreateVersionedRootSignatureDeserializer",
+                         Kernel::ToShimProc(&CreateDeserializerShim<&D3D12CreateVersionedRootSignatureDeserializer>));
 }
 } // namespace OpenEra::Graphics

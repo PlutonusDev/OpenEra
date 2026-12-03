@@ -23,7 +23,7 @@
             "D3D12XboxCreateDevice": "partial",
             "D3D12ConfigureVirtualMemoryX": "partial",
             "D3D12SerializeVersionedRootSignature": "implemented",
-            "D3D12CreateRootSignatureDeserializer": "missing"
+            "D3D12CreateRootSignatureDeserializer": "implemented"
           },
           "sources": {
             "D3D12XboxCreateDevice": ["#104", "#147", "#156", "#162", "#166"],
