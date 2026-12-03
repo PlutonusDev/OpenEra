@@ -15,6 +15,7 @@
 
 #include "Core/RangeAllocator.h"
 #include "Graphics/GpuAddressMap.h"
+#include "Graphics/ShaderMemory.h"
 
 namespace OpenEra::Graphics
 {
@@ -139,6 +140,8 @@ public:
         uint64_t PhysicalBytes = 0; // Physical pages mapped where the GPU sees them.
     };
     [[nodiscard]] Statistics Stats() const;
+    // Unified memory as recompiled shaders address it, attached to the device unified memory is on.
+    [[nodiscard]] ShaderMemory& Shaders() noexcept { return m_shaderMemory; }
     [[nodiscard]] std::optional<MemoryPool> PoolOf(const void* address) const;
 
 private:
@@ -186,6 +189,7 @@ private:
     std::vector<std::pair<uint64_t, uint64_t>> TakeDiscardedLocked(uint64_t start, uint64_t end);
 
     GpuAddressMap m_map;
+    ShaderMemory m_shaderMemory;
     mutable std::mutex m_mutex;
     std::map<uint64_t, Block> m_blocks;
     struct Exposure

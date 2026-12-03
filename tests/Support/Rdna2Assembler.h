@@ -132,6 +132,27 @@ public:
         return Raw({0xD800'0000U | (Op(Rdna2Encoding::Ds, name) << 18) | (offset1 << 8) | offset0,
                     address | (data0 << 8) | (data1 << 16) | (vdst << 24)});
     }
+    // s_load_* and s_buffer_load_*: from the SGPR pair (or descriptor) at `sbase` plus `offset`.
+    Program& Smem(std::string_view name, uint32_t sdata, uint32_t sbase, uint32_t offset)
+    {
+        return Raw({0xF400'0000U | (Op(Rdna2Encoding::Smem, name) << 18) | (sdata << 6) | (sbase / 2),
+                    (0x7DU << 25) | (offset & 0x1F'FFFFU)});
+    }
+    // buffer_*: the descriptor in s[resource..resource + 3], v[vaddr] as the offset (offen) or the index.
+    Program& Mubuf(std::string_view name, uint32_t vdata, uint32_t vaddr, uint32_t resource, uint32_t offset,
+                   bool indexed = false, bool returns = false)
+    {
+        return Raw({0xE000'0000U | (Op(Rdna2Encoding::Mubuf, name) << 18) | (returns ? 1U << 14 : 0) |
+                        (indexed ? 1U << 13 : 1U << 12) | offset,
+                    vaddr | (vdata << 8) | ((resource / 4) << 16) | (0x80U << 24)});
+    }
+    // global_*: s[saddr..saddr + 1] plus v[vaddr] plus `offset`.
+    Program& Global(std::string_view name, uint32_t vdst, uint32_t vaddr, uint32_t data, uint32_t saddr,
+                    uint32_t offset = 0)
+    {
+        return Raw({0xDC00'0000U | (Op(Rdna2Encoding::FlatGlobal, name) << 18) | (2U << 14) | (offset & 0xFFFU),
+                    vaddr | (data << 8) | (saddr << 16) | (vdst << 24)});
+    }
     // The SOPP branch offset from the next instruction's word to `target`'s.
     [[nodiscard]] uint16_t BranchTo(size_t target) const
     {

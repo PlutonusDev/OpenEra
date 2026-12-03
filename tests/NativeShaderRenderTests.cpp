@@ -1,11 +1,14 @@
 // Hand-assembled RDNA2 shaders, translated and compiled, drawing through Direct3D 12 on WARP: the pixels show
 // what the translated instructions computed.
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Windows.h>
@@ -17,6 +20,7 @@
 
 #include "Graphics/Rdna2Translator.h"
 #include "Graphics/ShaderCompiler.h"
+#include "Graphics/ShaderMemory.h"
 #include "Support/Rdna2Assembler.h"
 
 using namespace OpenEra::Graphics;
@@ -27,6 +31,10 @@ namespace
 {
 constexpr uint32_t kSize = 4;
 using Pixel = std::array<float, 4>;
+// Where the test's memory is, as title GPU addresses; its first words are the draw's user data.
+constexpr uint64_t kTitle = 0x12'3450'0000;
+constexpr uint64_t kMemoryBytes = 0x1'0000;
+constexpr uint32_t kPixelUserData = UserDataOffset(ShaderStage::Pixel) / 4;
 
 std::optional<std::vector<std::byte>> Compile(std::span<const uint32_t> code, ShaderStage stage,
                                               std::vector<std::string>* unsupported = nullptr)
@@ -67,8 +75,9 @@ ComPtr<ID3D12Device> WarpDevice()
     return device;
 }
 
-// Draws the full-screen triangle with `pixelCode` into a 4x4 RGBA32F target; the pixels, row by row.
-std::vector<Pixel> Render(std::span<const uint32_t> pixelCode)
+// Draws the full-screen triangle with `pixelCode` into a 4x4 RGBA32F target; the pixels, row by row. `memory`
+// starts at kTitle, and the pixel shader's user SGPRs are its words from kPixelUserData on.
+std::vector<Pixel> Render(std::span<const uint32_t> pixelCode, std::span<const uint32_t> memory = {})
 {
     const auto device = WarpDevice();
     if (device == nullptr)
@@ -85,9 +94,46 @@ std::vector<Pixel> Render(std::span<const uint32_t> pixelCode)
     const D3D12_ROOT_SIGNATURE_DESC rootDesc{};
     ComPtr<ID3DBlob> serialized;
     REQUIRE(SUCCEEDED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr)));
+    uint32_t first = 0;
+    const auto extended = ExtendRootSignature(
+        std::span(static_cast<const std::byte*>(serialized->GetBufferPointer()), serialized->GetBufferSize()), first);
+    REQUIRE(extended);
     ComPtr<ID3D12RootSignature> root;
-    REQUIRE(SUCCEEDED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-                                                  IID_PPV_ARGS(&root))));
+    REQUIRE(SUCCEEDED(device->CreateRootSignature(0, extended->data(), extended->size(), IID_PPV_ARGS(&root))));
+
+    // The memory, CPU-cached and GPU-visible as unified memory is, with views in a shader-visible heap.
+    ShaderMemory shaderMemory;
+    REQUIRE(shaderMemory.Attach(*device.Get()));
+    const D3D12_HEAP_PROPERTIES cached{.Type = D3D12_HEAP_TYPE_CUSTOM,
+                                       .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                                       .MemoryPoolPreference = D3D12_MEMORY_POOL_L0,
+                                       .CreationNodeMask = 0,
+                                       .VisibleNodeMask = 0};
+    D3D12_RESOURCE_DESC memoryDesc{};
+    memoryDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    memoryDesc.Width = kMemoryBytes;
+    memoryDesc.Height = 1;
+    memoryDesc.DepthOrArraySize = 1;
+    memoryDesc.MipLevels = 1;
+    memoryDesc.SampleDesc.Count = 1;
+    memoryDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    memoryDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> memoryBuffer;
+    REQUIRE(SUCCEEDED(device->CreateCommittedResource(&cached, D3D12_HEAP_FLAG_NONE, &memoryDesc,
+                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      IID_PPV_ARGS(&memoryBuffer))));
+    void* memoryWords = nullptr;
+    REQUIRE(SUCCEEDED(memoryBuffer->Map(0, nullptr, &memoryWords)));
+    REQUIRE(memory.size_bytes() <= kMemoryBytes);
+    std::memcpy(memoryWords, memory.data(), memory.size_bytes());
+    REQUIRE(shaderMemory.Map(kTitle, kMemoryBytes, *memoryBuffer.Get(), 0));
+    D3D12_DESCRIPTOR_HEAP_DESC viewsDesc{};
+    viewsDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    viewsDesc.NumDescriptors = ShaderMemory::kViews;
+    viewsDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ComPtr<ID3D12DescriptorHeap> views;
+    REQUIRE(SUCCEEDED(device->CreateDescriptorHeap(&viewsDesc, IID_PPV_ARGS(&views))));
+    shaderMemory.AddViewTable(views->GetCPUDescriptorHandleForHeapStart());
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pipelineDesc{}; // NOLINT(bugprone-invalid-enum-default-initialization)
     pipelineDesc.pRootSignature = root.Get();
@@ -171,6 +217,12 @@ std::vector<Pixel> Render(std::span<const uint32_t> pixelCode)
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
     list->SetGraphicsRootSignature(root.Get());
+    std::array<ID3D12DescriptorHeap*, 1> heaps{views.Get()};
+    list->SetDescriptorHeaps(1, heaps.data());
+    list->SetGraphicsRootDescriptorTable(first, views->GetGPUDescriptorHandleForHeapStart());
+    list->SetGraphicsRootShaderResourceView(first + 1, shaderMemory.PageTable());
+    const std::array<uint32_t, 2> userData{static_cast<uint32_t>(kTitle), static_cast<uint32_t>(kTitle >> 32)};
+    list->SetGraphicsRoot32BitConstants(first + 2, 2, userData.data(), 0);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list->DrawInstanced(3, 1, 0, 0);
     D3D12_RESOURCE_BARRIER barrier{};
@@ -212,6 +264,7 @@ std::vector<Pixel> Render(std::span<const uint32_t> pixelCode)
                     sizeof(Pixel) * kSize);
     }
     readback->Unmap(0, nullptr);
+    memoryBuffer->Unmap(0, nullptr);
     return pixels;
 }
 
@@ -337,10 +390,96 @@ TEST_CASE("Packed and mixed-precision instructions run", "[graphics][shaders][rd
 TEST_CASE("A pixel shader with untranslated instructions shows magenta", "[graphics][shaders][rdna2]")
 {
     Program body;
-    // s_load_dword s0, s[0:1], 0: scalar memory isn't bound yet.
-    body.Raw({0xF400'0000, 0xFA00'0000}).Vop1("v_mov_b32", 2, kOne);
+    // Typed buffer loads aren't translated yet.
+    body.Mubuf("buffer_load_format_x", 6, 0, 0, 0).Vop1("v_mov_b32", 2, kOne);
     std::vector<std::string> unsupported;
     std::ignore = Compile(PixelShader(body), ShaderStage::Pixel, &unsupported);
-    CHECK(unsupported == std::vector<std::string>{"s_load_dword"});
+    CHECK(unsupported == std::vector<std::string>{"buffer_load_format_x"});
     CheckEveryPixel(Render(PixelShader(body)), {1.0f, 0.0f, 1.0f, 1.0f});
+}
+
+namespace
+{
+// Memory for a test: `words` at byte offsets from kTitle, the pixel shader's s[0:1] pointing at kTitle + `pointer`.
+std::vector<uint32_t> Memory(uint32_t pointer, std::initializer_list<std::pair<uint32_t, uint32_t>> words)
+{
+    std::vector<uint32_t> memory(kMemoryBytes / 4);
+    memory.at(kPixelUserData) = static_cast<uint32_t>(kTitle + pointer);
+    memory.at(kPixelUserData + 1) = static_cast<uint32_t>((kTitle + pointer) >> 32);
+    for (const auto& [offset, value] : words)
+    {
+        memory.at(offset / 4) = value;
+    }
+    return memory;
+}
+
+uint32_t Bits(float value)
+{
+    return std::bit_cast<uint32_t>(value);
+}
+
+} // namespace
+
+TEST_CASE("Scalar loads read constants from an address in user SGPRs", "[graphics][shaders][rdna2]")
+{
+    Program body;
+    body.Smem("s_load_dword", 8, 0, 0x10)
+        .Smem("s_load_dwordx4", 4, 0, 0)
+        .Sopp("s_waitcnt")
+        .Vop1("v_mov_b32", 2, S(4))
+        .Vop1("v_mov_b32", 3, S(5))
+        .Vop1("v_mov_b32", 4, S(6))
+        .Vop1("v_mov_b32", 5, S(8));
+    const auto memory = Memory(
+        0x100,
+        {{0x100, Bits(1.5f)}, {0x104, Bits(2.5f)}, {0x108, Bits(3.5f)}, {0x10C, Bits(4.5f)}, {0x110, Bits(9.0f)}});
+    CheckEveryPixel(Render(PixelShader(body), memory), {1.5f, 2.5f, 3.5f, 9.0f});
+}
+
+TEST_CASE("Scalar buffer loads read within their descriptor's range", "[graphics][shaders][rdna2]")
+{
+    Program body;
+    body.Smem("s_load_dwordx4", 4, 0, 0)
+        .Sopp("s_waitcnt")
+        .Smem("s_buffer_load_dwordx4", 8, 4, 0)
+        .Sopp("s_waitcnt")
+        .Vop1("v_cvt_f32_u32", 2, S(8))
+        .Vop1("v_cvt_f32_u32", 3, S(9))
+        .Vop1("v_cvt_f32_u32", 4, S(10))
+        .Vop1("v_cvt_f32_u32", 5, S(11));
+    // An 8-byte buffer: the last two dwords are past it and read zero.
+    const auto base = kTitle + 0x300;
+    const auto memory = Memory(0x200, {{0x200, static_cast<uint32_t>(base)},
+                                       {0x204, static_cast<uint32_t>(base >> 32)},
+                                       {0x208, 8},
+                                       {0x300, 10},
+                                       {0x304, 20},
+                                       {0x308, 30},
+                                       {0x30C, 40}});
+    CheckEveryPixel(Render(PixelShader(body), memory), {10.0f, 20.0f, 0.0f, 0.0f});
+}
+
+TEST_CASE("Buffer and global loads and stores reach memory", "[graphics][shaders][rdna2]")
+{
+    Program body;
+    body.Smem("s_load_dwordx4", 4, 0, 0)
+        .Sopp("s_waitcnt")
+        .Vop1("v_mov_b32", 6, Int(4))
+        .Mubuf("buffer_load_dword", 2, 6, 4, 0) // 0x404: 3
+        .Vop1("v_mov_b32", 7, kTwo)
+        .Mubuf("buffer_store_dword", 7, 6, 4, 0x20) // 0x424 = 2
+        .Mubuf("buffer_load_dword", 3, 6, 4, 0x20)
+        .Vop1("v_mov_b32", 8, Int(0))
+        .Global("global_load_dword", 4, 8, 0, 0, 0x208) // 0x408: 5
+        .Vop1("v_mov_b32", 9, kFour)
+        .Global("global_store_dword", 0, 8, 9, 0, 0x230) // 0x430 = 4
+        .Mubuf("buffer_load_dword", 5, 6, 4, 0x2C)       // 0x430
+        .Sopp("s_waitcnt");
+    const auto base = kTitle + 0x400;
+    const auto memory = Memory(0x200, {{0x200, static_cast<uint32_t>(base)},
+                                       {0x204, static_cast<uint32_t>(base >> 32)},
+                                       {0x208, 0x100},
+                                       {0x404, Bits(3.0f)},
+                                       {0x408, Bits(5.0f)}});
+    CheckEveryPixel(Render(PixelShader(body), memory), {3.0f, 2.0f, 5.0f, 4.0f});
 }

@@ -31,6 +31,7 @@
 #include "Graphics/ShaderCache.h"
 #include "Graphics/ShaderTranslator.h"
 #include "Graphics/UnifiedMemory.h"
+#include "Graphics/UserData.h"
 #include "Kernel/MemoryShims.h"
 #include "Kernel/Recording.h"
 #include "Kernel/ShimGuard.h"
@@ -282,6 +283,90 @@ struct FenceMirror
     }
 };
 
+// Allocators: memory for the user data of draws with recompiled shaders, in unified memory so the shaders read it
+// by address. Reused once the allocator is reset, when the GPU is done with what was recorded from it.
+class UserDataPool
+{
+public:
+    static constexpr uint64_t kBlockBytes = uint64_t{64} << 10;
+    static constexpr uint64_t kAlignment = 256;
+
+    UserDataPool() = default;
+    UserDataPool(const UserDataPool&) = delete;
+    UserDataPool& operator=(const UserDataPool&) = delete;
+    UserDataPool(UserDataPool&&) = delete;
+    UserDataPool& operator=(UserDataPool&&) = delete;
+    ~UserDataPool()
+    {
+        for (void* const block : m_blocks)
+        {
+            int freed = 0;
+            std::ignore = UnifiedMemory::Instance().Free(block, 0, MEM_RELEASE, freed);
+        }
+    }
+
+    // `values` copied into the pool; their title address, or 0 if there's no memory for them.
+    [[gsl::suppress("bounds.1")]] uint64_t Allocate(std::span<const uint32_t> values) noexcept
+    {
+        const uint64_t bytes = (values.size_bytes() + kAlignment - 1) / kAlignment * kAlignment;
+        if (bytes > kBlockBytes)
+        {
+            return 0;
+        }
+        if (m_block < m_blocks.size() && m_used + bytes > kBlockBytes)
+        {
+            ++m_block;
+            m_used = 0;
+        }
+        if (m_block == m_blocks.size())
+        {
+            void* const block = UnifiedMemory::Instance().Allocate(nullptr, kBlockBytes, kBlockBytes, 0, false);
+            if (block == nullptr)
+            {
+                return 0;
+            }
+            try
+            {
+                m_blocks.push_back(block);
+            }
+            catch (...)
+            {
+                int freed = 0;
+                std::ignore = UnifiedMemory::Instance().Free(block, 0, MEM_RELEASE, freed);
+                return 0;
+            }
+        }
+        auto* const at = static_cast<std::byte*>(m_blocks.at(m_block)) + m_used;
+        std::memcpy(at, values.data(), values.size_bytes());
+        m_used += bytes;
+        return std::bit_cast<uint64_t>(at);
+    }
+
+    void Reset() noexcept
+    {
+        m_block = 0;
+        m_used = 0;
+    }
+
+private:
+    std::vector<void*> m_blocks;
+    size_t m_block = 0;
+    uint64_t m_used = 0;
+};
+
+// Lists: what draws and dispatches with recompiled shaders need, as the title last set it.
+struct ListBindings
+{
+    RootArguments Graphics;
+    RootArguments Compute;
+    // The bound root signatures' first ShaderMemory parameter, if they have them.
+    std::optional<uint32_t> GraphicsMemory;
+    std::optional<uint32_t> ComputeMemory;
+    std::shared_ptr<const PipelineUserData> Pipeline;
+    std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> Views; // ShaderMemory's views in the bound view heap.
+    UserDataPool* Pool = nullptr;                     // The list's allocator's.
+};
+
 struct StandIn
 {
     const SlotFunction* Vtable = nullptr;
@@ -313,6 +398,16 @@ struct StandIn
     std::optional<D3D12_RESOURCE_DESC> ConsoleDesc;
     // Lists: the pipeline set last has no desktop pipeline (IsUntranslated), so draws and dispatches are skipped.
     mutable std::atomic<bool> SkipWork{false};
+    // Root signatures: where ShaderMemory's parameters start, if it was made with them.
+    std::optional<uint32_t> MemoryParameter;
+    // Shader-visible view heaps: ShaderMemory's views at the heap's end.
+    std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> ViewTable;
+    std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> ViewTableGpu;
+    // Pipelines with recompiled shaders: the user data they read.
+    std::shared_ptr<const PipelineUserData> UserData;
+    // Lists: made on first use. Allocators: made when a list first needs it.
+    mutable std::unique_ptr<ListBindings> Bindings;
+    std::unique_ptr<UserDataPool> Pool;
 
     StandIn() = default;
     StandIn(const StandIn&) = delete;
@@ -321,6 +416,10 @@ struct StandIn
     StandIn& operator=(StandIn&&) = delete;
     ~StandIn()
     {
+        if (ViewTable)
+        {
+            UnifiedMemory::Instance().Shaders().RemoveViewTable(*ViewTable);
+        }
         if (ExposedAddress)
         {
             UnifiedMemory::Instance().Unexpose(TitleAddress);
@@ -659,6 +758,198 @@ bool IsStandIn(const void* object) noexcept;
 
 // A register argument for the log: its value, and which stand-in it is if it's one of ours.
 std::string Describe(uint64_t value);
+
+// A list's bindings, made on first use; null if there's no memory for them.
+ListBindings* BindingsOf(const StandIn* list) noexcept
+{
+    if (list == nullptr)
+    {
+        return nullptr;
+    }
+    if (!list->Bindings)
+    {
+        try
+        {
+            list->Bindings = std::make_unique<ListBindings>();
+        }
+        catch (...)
+        {
+            return nullptr;
+        }
+    }
+    return list->Bindings.get();
+}
+
+// An allocator stand-in's user data pool, made on first use.
+UserDataPool* PoolOf(void* allocator) noexcept
+{
+    if (!IsStandIn(allocator) || static_cast<StandIn*>(allocator)->Type != Kind::Allocator)
+    {
+        return nullptr;
+    }
+    auto& pool = static_cast<StandIn*>(allocator)->Pool;
+    if (!pool)
+    {
+        try
+        {
+            pool = std::make_unique<UserDataPool>();
+        }
+        catch (...)
+        {
+            return nullptr;
+        }
+    }
+    return pool.get();
+}
+
+// The user data a pipeline stand-in's recompiled shaders read; null for other pipelines.
+std::shared_ptr<const PipelineUserData> UserDataOf(const void* pipeline) noexcept
+{
+    return IsStandIn(pipeline) ? static_cast<const StandIn*>(pipeline)->UserData : nullptr;
+}
+
+// A list starts over (created or reset): nothing bound, user data from `allocator`.
+void ResetBindings(const StandIn* list, void* allocator, const void* pipeline) noexcept
+{
+    if (ListBindings* const bindings = BindingsOf(list))
+    {
+        bindings->Graphics.clear();
+        bindings->Compute.clear();
+        bindings->GraphicsMemory.reset();
+        bindings->ComputeMemory.reset();
+        bindings->Views.reset();
+        bindings->Pipeline = UserDataOf(pipeline);
+        bindings->Pool = PoolOf(allocator);
+    }
+}
+
+// The root arguments the list's graphics or compute root signature has.
+RootArguments* ArgumentsOf(const StandIn* list, bool compute) noexcept
+{
+    ListBindings* const bindings = BindingsOf(list);
+    if (bindings == nullptr)
+    {
+        return nullptr;
+    }
+    return compute ? &bindings->Compute : &bindings->Graphics;
+}
+
+void NoteRootSignature(const StandIn* list, bool compute, const void* signature) noexcept
+{
+    if (ListBindings* const bindings = BindingsOf(list))
+    {
+        (compute ? bindings->Compute : bindings->Graphics).clear();
+        const std::optional<uint32_t> memory =
+            IsStandIn(signature) ? static_cast<const StandIn*>(signature)->MemoryParameter : std::nullopt;
+        (compute ? bindings->ComputeMemory : bindings->GraphicsMemory) = memory;
+    }
+}
+
+void NoteRootAddress(const StandIn* list, bool compute, uint32_t parameter, uint64_t address) noexcept
+{
+    try
+    {
+        if (RootArguments* const arguments = ArgumentsOf(list, compute))
+        {
+            (*arguments)[parameter].Address = address;
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the user data then lacks it.
+    {
+    }
+}
+
+[[gsl::suppress("bounds.1")]] void NoteRootConstants(const StandIn* list, bool compute, uint32_t parameter,
+                                                     uint32_t count, const void* data, uint32_t offset) noexcept
+{
+    try
+    {
+        if (RootArguments* const arguments = ArgumentsOf(list, compute); arguments != nullptr && data != nullptr)
+        {
+            SetRootConstants(*arguments, parameter, std::span(static_cast<const uint32_t*>(data), count), offset);
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the user data then lacks them.
+    {
+    }
+}
+
+// Before a draw or dispatch with recompiled shaders: their user data, written to the allocator's memory now,
+// the memory views and the page table. False if they can't be bound; the work is then skipped, since the
+// shaders would read unbound views.
+[[gsl::suppress("f.6"), gsl::suppress("type.1")]] bool BindUserData(const StandIn* self,
+                                                                    ID3D12GraphicsCommandList& list, bool compute,
+                                                                    std::string_view method) noexcept
+{
+    const ListBindings* const bindings = self == nullptr ? nullptr : self->Bindings.get();
+    if (bindings == nullptr || bindings->Pipeline == nullptr)
+    {
+        return true;
+    }
+    try
+    {
+        const PipelineUserData& pipeline = *bindings->Pipeline;
+        const auto parameter = compute ? bindings->ComputeMemory : bindings->GraphicsMemory;
+        const D3D12_GPU_VIRTUAL_ADDRESS pages = UnifiedMemory::Instance().Shaders().PageTable();
+        std::string_view missing;
+        if (!parameter)
+        {
+            missing = "the root signature has no memory parameters";
+        }
+        else if (!bindings->Views)
+        {
+            missing = "no view heap with memory views is set";
+        }
+        else if (bindings->Pool == nullptr || pages == 0)
+        {
+            missing = "no memory for user data";
+        }
+        if (!missing.empty())
+        {
+            Record(std::format("{} with recompiled shaders", method), std::format("skipped: {}", missing));
+            return false;
+        }
+        std::array<uint32_t, size_t{kUserSgprs} * 2> values{};
+        const auto first = StageUserSgprs(compute ? pipeline.Compute : pipeline.Vertex,
+                                          compute ? bindings->Compute : bindings->Graphics);
+        std::ranges::copy(first, values.begin());
+        if (!compute)
+        {
+            std::ranges::copy(StageUserSgprs(pipeline.Pixel, bindings->Graphics), values.begin() + kUserSgprs);
+        }
+        const uint64_t address =
+            bindings->Pool->Allocate(std::span(values).first(compute ? kUserSgprs : values.size()));
+        if (address == 0)
+        {
+            Record(std::format("{} with recompiled shaders", method), "skipped: no memory for user data");
+            return false;
+        }
+        const std::array<uint32_t, 2> words{static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
+        if (RemovalDataEnabled() && !pipeline.Shaders.empty())
+        {
+            // A context in the breadcrumbs: which shaders a hung draw or dispatch ran.
+            list.SetMarker(0, pipeline.Shaders.c_str(),
+                           static_cast<UINT>((pipeline.Shaders.size() + 1) * sizeof(wchar_t)));
+        }
+        if (compute)
+        {
+            list.SetComputeRootDescriptorTable(*parameter, *bindings->Views);
+            list.SetComputeRootShaderResourceView(*parameter + 1, pages);
+            list.SetComputeRoot32BitConstants(*parameter + 2, 2, words.data(), 0);
+        }
+        else
+        {
+            list.SetGraphicsRootDescriptorTable(*parameter, *bindings->Views);
+            list.SetGraphicsRootShaderResourceView(*parameter + 1, pages);
+            list.SetGraphicsRoot32BitConstants(*parameter + 2, 2, words.data(), 0);
+        }
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
 
 template <typename Interface>
 Interface* InnerAs(const StandIn* self) noexcept
@@ -1190,7 +1481,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandListConsole(const StandIn* self, co
         }
     }
     const uint32_t nodeMask = desc->NodeMask;
-    return CreateChild<ID3D12GraphicsCommandList>(
+    const HRESULT result = CreateChild<ID3D12GraphicsCommandList>(
         Kind::List, riid, list, "device::CreateCommandList",
         [&](ComPtr<ID3D12GraphicsCommandList>& created) noexcept
         {
@@ -1198,6 +1489,11 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandListConsole(const StandIn* self, co
                                              Unwrap<ID3D12CommandAllocator>(allocator),
                                              Unwrap<ID3D12PipelineState>(initialState), IID_PPV_ARGS(&created));
         });
+    if (SUCCEEDED(result) && list != nullptr && *list != nullptr)
+    {
+        ResetBindings(static_cast<const StandIn*>(*list), allocator, initialState);
+    }
+    return result;
 }
 
 // device slot 36: CreateFence. Observed at the known call as (0, D3D12_FENCE_FLAG_NONE, the desktop
@@ -1225,6 +1521,22 @@ HRESULT STDMETHODCALLTYPE DeviceCreateFence(const StandIn* self, UINT64 initialV
     return list == nullptr ? E_NOTIMPL : list->Close();
 }
 
+// Puts ShaderMemory's views at the end of a new shader-visible view heap, past the descriptors the title uses.
+[[gsl::suppress("f.6")]] void AddMemoryViews(ID3D12Device& device, StandIn& heap) noexcept
+{
+    auto* const desktop = InnerAs<ID3D12DescriptorHeap>(&heap);
+    if (desktop == nullptr || desktop->GetDesc().NumDescriptors < ShaderMemory::kViews)
+    {
+        return;
+    }
+    const uint64_t offset =
+        static_cast<uint64_t>(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)) *
+        (desktop->GetDesc().NumDescriptors - ShaderMemory::kViews);
+    heap.ViewTable = D3D12_CPU_DESCRIPTOR_HANDLE{desktop->GetCPUDescriptorHandleForHeapStart().ptr + offset};
+    heap.ViewTableGpu = D3D12_GPU_DESCRIPTOR_HANDLE{desktop->GetGPUDescriptorHandleForHeapStart().ptr + offset};
+    UnifiedMemory::Instance().Shaders().AddViewTable(*heap.ViewTable);
+}
+
 // Gives a new heap its place in the title's memory (DescriptorRanges), sized for the descriptors the
 // title asked for at the increment it's told. Without one, the title sees the desktop heap's start.
 // COM methods report failure through HRESULTs and never throw.
@@ -1243,10 +1555,11 @@ HRESULT STDMETHODCALLTYPE DeviceCreateFence(const StandIn* self, UINT64 initialV
     {
         return;
     }
+    const uint64_t titleDescriptors = desktop->GetDesc().NumDescriptors - (heap.ViewTable ? ShaderMemory::kViews : 0);
     const DescriptorRange range{.Title = std::bit_cast<uint64_t>(title),
                                 .TitleBytes = bytes,
                                 .Desktop = desktop->GetCPUDescriptorHandleForHeapStart().ptr,
-                                .DesktopBytes = increment * desktop->GetDesc().NumDescriptors,
+                                .DesktopBytes = increment * titleDescriptors,
                                 .Increment = increment};
     if (!DescriptorRanges::Instance().Add(range))
     {
@@ -1259,8 +1572,9 @@ HRESULT STDMETHODCALLTYPE DeviceCreateFence(const StandIn* self, UINT64 initialV
 // device slot 14: CreateDescriptorHeap. Observed at the known call as (description, the desktop
 // ID3D12DescriptorHeap IID, out pointer), the description reading Type 2 (RTV), 2 descriptors,
 // no flags: the desktop slot, with the desktop D3D12_DESCRIPTOR_HEAP_DESC layout.
-HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
-                                                     REFIID riid, void** heap) noexcept
+[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self,
+                                                                              const D3D12_DESCRIPTOR_HEAP_DESC* desc,
+                                                                              REFIID riid, void** heap) noexcept
 {
     auto* const device = InnerAs<ID3D12Device>(self);
     if (device == nullptr)
@@ -1268,19 +1582,29 @@ HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self, const 
         Record("device::slot014", "no desktop device");
         return E_NOTIMPL;
     }
+    // Shader-visible view heaps end with ShaderMemory's views, for recompiled shaders, when unified memory is on
+    // this device.
+    const bool shaderVisible = desc != nullptr && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                               (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
+    const bool views = shaderVisible && desc->NumDescriptors <= UINT_MAX - ShaderMemory::kViews &&
+                       UnifiedMemory::Instance().Device().Get() == device;
+    D3D12_DESCRIPTOR_HEAP_DESC asked{};
+    if (desc != nullptr)
+    {
+        asked = *desc;
+        asked.NumDescriptors += views ? ShaderMemory::kViews : 0;
+    }
     const HRESULT created = CreateChild<ID3D12DescriptorHeap>(
         Kind::Heap, riid, heap, "device::CreateDescriptorHeap",
         [&](ComPtr<ID3D12DescriptorHeap>& created) noexcept
         {
-            HRESULT result = device->CreateDescriptorHeap(desc, IID_PPV_ARGS(&created));
+            HRESULT result = device->CreateDescriptorHeap(desc == nullptr ? nullptr : &asked, IID_PPV_ARGS(&created));
             // A retail title asks for a shader-visible view heap of 1,245,184 descriptors, more than the
             // desktop's 1,000,000. It gets the most the desktop allows; indices past that would be lost.
             constexpr UINT kDesktopViewHeapLimit = 1'000'000;
-            if (FAILED(result) && desc != nullptr && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-                (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 &&
-                desc->NumDescriptors > kDesktopViewHeapLimit)
+            if (FAILED(result) && shaderVisible && asked.NumDescriptors > kDesktopViewHeapLimit)
             {
-                D3D12_DESCRIPTOR_HEAP_DESC capped = *desc;
+                D3D12_DESCRIPTOR_HEAP_DESC capped = asked;
                 capped.NumDescriptors = kDesktopViewHeapLimit;
                 result = device->CreateDescriptorHeap(&capped, IID_PPV_ARGS(&created));
                 if (SUCCEEDED(result))
@@ -1312,7 +1636,12 @@ HRESULT STDMETHODCALLTYPE DeviceCreateDescriptorHeap(const StandIn* self, const 
         });
     if (SUCCEEDED(created) && desc != nullptr && heap != nullptr && *heap != nullptr)
     {
-        PlaceInTitleMemory(*device, *desc, *static_cast<StandIn*>(*heap));
+        auto& standIn = *static_cast<StandIn*>(*heap);
+        if (views)
+        {
+            AddMemoryViews(*device, standIn);
+        }
+        PlaceInTitleMemory(*device, *desc, standIn);
     }
     return created;
 }
@@ -1943,9 +2272,13 @@ template <typename Use>
 }
 
 // device slot 16: CreateRootSignature. Observed as (0, a blob starting "DXBC", its size, riid, out):
-// the desktop slot. The blob is the title's own compiled root signature.
-HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT nodeMask, const void* blob, SIZE_T size,
-                                                    REFIID riid, void** signature) noexcept
+// the desktop slot. The blob is the title's own compiled root signature. It's made with ShaderMemory's
+// parameters after the title's, so pipelines with recompiled shaders can be made with it; without them if that's
+// refused (too large).
+[[gsl::suppress("bounds.1")]] HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT nodeMask,
+                                                                                  const void* blob, SIZE_T size,
+                                                                                  REFIID riid,
+                                                                                  void** signature) noexcept
 {
     auto* const device = InnerAs<ID3D12Device>(self);
     if (device == nullptr)
@@ -1953,21 +2286,40 @@ HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT no
         Record("device::slot016", "no desktop device");
         return E_NOTIMPL;
     }
-    return CreateChild<ID3D12RootSignature>(
+    std::optional<uint32_t> memory;
+    const HRESULT result = CreateChild<ID3D12RootSignature>(
         Kind::RootSignature, riid, signature, "device::CreateRootSignature",
         [&](ComPtr<ID3D12RootSignature>& created) noexcept
         {
-            const HRESULT result = device->CreateRootSignature(nodeMask, blob, size, IID_PPV_ARGS(&created));
-            return FAILED(result)
-                       ? WithoutConsoleRootFlags(blob, size, "device::CreateRootSignature", result,
-                                                 [&](std::span<const std::byte> desktop) noexcept
-                                                 {
-                                                     return device->CreateRootSignature(nodeMask, desktop.data(),
-                                                                                        desktop.size(),
-                                                                                        IID_PPV_ARGS(&created));
-                                                 })
-                       : result;
+            const auto create = [&](std::span<const std::byte> desktop) noexcept
+            {
+                try
+                {
+                    uint32_t first = 0;
+                    if (const auto extended = ExtendRootSignature(desktop, first);
+                        extended && SUCCEEDED(device->CreateRootSignature(nodeMask, extended->data(), extended->size(),
+                                                                          IID_PPV_ARGS(&created))))
+                    {
+                        memory = first;
+                        return S_OK;
+                    }
+                }
+                catch (...) // NOLINT(bugprone-empty-catch): made as it is instead.
+                {
+                }
+                [[gsl::suppress("f.6")]] return device->CreateRootSignature(nodeMask, desktop.data(), desktop.size(),
+                                                                            IID_PPV_ARGS(&created));
+            };
+            const HRESULT made =
+                blob == nullptr ? E_INVALIDARG : create(std::span(static_cast<const std::byte*>(blob), size));
+            return FAILED(made) ? WithoutConsoleRootFlags(blob, size, "device::CreateRootSignature", made, create)
+                                : made;
         });
+    if (SUCCEEDED(result) && signature != nullptr && *signature != nullptr)
+    {
+        static_cast<StandIn*>(*signature)->MemoryParameter = memory;
+    }
+    return result;
 }
 
 // A shader's bytes.
@@ -1978,10 +2330,37 @@ HRESULT STDMETHODCALLTYPE DeviceCreateRootSignature(const StandIn* self, UINT no
                : std::span(static_cast<const std::byte*>(shader.pShaderBytecode), shader.BytecodeLength);
 }
 
+// Whether recompiled DXIL reads user data or memory through ShaderMemory: its page table's name is in the
+// DXIL's resource metadata.
+bool UsesShaderMemory(std::span<const std::byte> dxil)
+{
+    constexpr std::string_view kName = "g_pages";
+    return !std::ranges::search(dxil, std::as_bytes(std::span(kName))).empty();
+}
+
+// The user data a pipeline's recompiled shaders read, kept on its stand-in.
+void KeepUserData(void** pipeline, HRESULT result, const std::optional<PipelineUserData>& userData) noexcept
+{
+    if (FAILED(result) || !userData || pipeline == nullptr || *pipeline == nullptr || !IsStandIn(*pipeline))
+    {
+        return;
+    }
+    try
+    {
+        static_cast<StandIn*>(*pipeline)->UserData = std::make_shared<const PipelineUserData>(*userData);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): its draws are then made without user data.
+    {
+    }
+}
+
 // Swaps a native console shader for its DXIL, if the shader cache has it or translates it now
 // (ResolveNativeShader); `kept` holds the DXIL until the pipeline is made. Native shaders reach no desktop
 // driver, whatever its GPU: handing one over can end the process in the driver. False if this one has no DXIL.
-bool ResolveShader(D3D12_SHADER_BYTECODE& shader, std::vector<std::vector<std::byte>>& kept) noexcept
+// A recompiled shader that reads user data or memory sets `userData` and its stage's user data table.
+[[gsl::suppress("f.23")]] bool ResolveShader(D3D12_SHADER_BYTECODE& shader, std::vector<std::vector<std::byte>>& kept,
+                                             std::optional<PipelineUserData>* userData = nullptr,
+                                             std::vector<UserDataEntry> PipelineUserData::* stage = nullptr) noexcept
 {
     if (!IsNativeShader(BytesOf(shader)))
     {
@@ -1993,6 +2372,38 @@ bool ResolveShader(D3D12_SHADER_BYTECODE& shader, std::vector<std::vector<std::b
         if (!dxil)
         {
             return false;
+        }
+        if (userData != nullptr && UsesShaderMemory(*dxil))
+        {
+            if (!*userData)
+            {
+                userData->emplace();
+            }
+            if (const auto native = ReadNativeProgram(BytesOf(shader)); native && stage != nullptr)
+            {
+                (**userData).*stage = native->UserData;
+            }
+            if (const auto hash = HashShader(BytesOf(shader)))
+            {
+                constexpr size_t kHashDigits = 16;
+                const std::string digits = ToHex(*hash).substr(0, kHashDigits);
+                using namespace std::string_view_literals;
+                std::wstring_view name = L"cs"sv;
+                if (stage == &PipelineUserData::Vertex)
+                {
+                    name = L"vs"sv;
+                }
+                else if (stage == &PipelineUserData::Pixel)
+                {
+                    name = L"ps"sv;
+                }
+                auto& shaders = (**userData).Shaders;
+                if (!shaders.empty())
+                {
+                    shaders += L' ';
+                }
+                shaders += std::format(L"{} {}", name, std::wstring(digits.begin(), digits.end()));
+            }
         }
         kept.push_back(std::move(*dxil));
         shader = D3D12_SHADER_BYTECODE{.pShaderBytecode = kept.back().data(), .BytecodeLength = kept.back().size()};
@@ -2092,15 +2503,20 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desktop = *desc;
     desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
     std::vector<std::vector<std::byte>> kept;
-    for (const auto shader : std::array{std::ref(desktop.VS), std::ref(desktop.PS), std::ref(desktop.DS),
-                                        std::ref(desktop.HS), std::ref(desktop.GS)})
+    std::optional<PipelineUserData> userData;
+    if (!ResolveShader(desktop.VS, kept, &userData, &PipelineUserData::Vertex) ||
+        !ResolveShader(desktop.PS, kept, &userData, &PipelineUserData::Pixel))
+    {
+        return UntranslatedPipeline(riid, pipeline, "device::CreateGraphicsPipelineState");
+    }
+    for (const auto shader : std::array{std::ref(desktop.DS), std::ref(desktop.HS), std::ref(desktop.GS)})
     {
         if (!ResolveShader(shader.get(), kept))
         {
             return UntranslatedPipeline(riid, pipeline, "device::CreateGraphicsPipelineState");
         }
     }
-    return OrUntranslated(
+    const HRESULT result = OrUntranslated(
         riid, pipeline, "device::CreateGraphicsPipelineState", !kept.empty(),
         CreateChild<ID3D12PipelineState>(
             Kind::PipelineState, riid, pipeline, "device::CreateGraphicsPipelineState",
@@ -2114,6 +2530,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
                 }
                 return result;
             }));
+    KeepUserData(pipeline, result, userData);
+    return result;
 }
 
 // device slot 62: the console's CreateComputePipelineState. Observed as (&description, 0, 0, the desktop
@@ -2144,11 +2562,16 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
     D3D12_COMPUTE_PIPELINE_STATE_DESC desktop = *desc;
     desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
     std::vector<std::vector<std::byte>> kept;
-    if (!ResolveShader(desktop.CS, kept))
+    std::optional<PipelineUserData> userData;
+    if (!ResolveShader(desktop.CS, kept, &userData, &PipelineUserData::Compute))
     {
         return UntranslatedPipeline(riid, pipeline, "device::CreateComputePipelineState");
     }
-    return OrUntranslated(
+    if (userData)
+    {
+        userData->IsCompute = true;
+    }
+    const HRESULT result = OrUntranslated(
         riid, pipeline, "device::CreateComputePipelineState", !kept.empty(),
         CreateChild<ID3D12PipelineState>(
             Kind::PipelineState, riid, pipeline, "device::CreateComputePipelineState",
@@ -2168,6 +2591,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
                 }
                 return result;
             }));
+    KeepUserData(pipeline, result, userData);
+    return result;
 }
 
 // resource slot 8: Map. Observed as (0, null, &out) on the upload buffers: the desktop slot.
@@ -2609,7 +3034,9 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandSignature(const StandIn* self, cons
     {
         return;
     }
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    const bool compute = self->Bindings && self->Bindings->Pipeline && self->Bindings->Pipeline->IsCompute;
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+        list != nullptr && BindUserData(self, *list, compute, "list::ExecuteIndirect"))
     {
         list->ExecuteIndirect(Unwrap<ID3D12CommandSignature>(signature), count, Unwrap<ID3D12Resource>(arguments),
                               argumentOffset + OffsetOf(arguments), Unwrap<ID3D12Resource>(counts),
@@ -2762,6 +3189,7 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
         // Pointer-aligned, as the stream is.
         std::vector<uint64_t> words((desc->SizeInBytes + 7) / 8);
         std::vector<std::vector<std::byte>> kept; // DXIL for native shaders, until the pipeline is made.
+        std::optional<PipelineUserData> userData;
         std::memcpy(words.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
         const auto stream = std::as_writable_bytes(std::span(words)).first(desc->SizeInBytes);
         for (size_t offset = 0; offset + sizeof(uint32_t) <= stream.size();)
@@ -2782,7 +3210,22 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
                 D3D12_SHADER_BYTECODE shader{};
                 const auto value = stream.subspan(offset + sizeof(void*), sizeof(shader));
                 std::memcpy(&shader, value.data(), sizeof(shader));
-                if (!ResolveShader(shader, kept))
+                std::vector<UserDataEntry> PipelineUserData::* stage = nullptr;
+                switch (type)
+                {
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+                    stage = &PipelineUserData::Vertex;
+                    break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+                    stage = &PipelineUserData::Pixel;
+                    break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+                    stage = &PipelineUserData::Compute;
+                    break;
+                default:
+                    break;
+                }
+                if (!ResolveShader(shader, kept, stage == nullptr ? nullptr : &userData, stage))
                 {
                     return UntranslatedPipeline(riid, pipeline, "device::CreatePipelineState");
                 }
@@ -2800,7 +3243,11 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
         }
         const D3D12_PIPELINE_STATE_STREAM_DESC copied{.SizeInBytes = desc->SizeInBytes,
                                                       .pPipelineStateSubobjectStream = words.data()};
-        return OrUntranslated(
+        if (userData)
+        {
+            userData->IsCompute = !userData->Compute.empty();
+        }
+        const HRESULT result = OrUntranslated(
             riid, pipeline, "device::CreatePipelineState", !kept.empty(),
             CreateChild<ID3D12PipelineState>(
                 Kind::PipelineState, riid, pipeline, "device::CreatePipelineState",
@@ -2814,6 +3261,8 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
                     }
                     return result;
                 }));
+        KeepUserData(pipeline, result, userData);
+        return result;
     }
     catch (...)
     {
@@ -2845,7 +3294,8 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
     }
     ComPtr<ID3D12GraphicsCommandList6> list;
     if (auto* const inner = InnerAs<ID3D12GraphicsCommandList>(self);
-        inner != nullptr && SUCCEEDED(inner->QueryInterface(IID_PPV_ARGS(&list))))
+        inner != nullptr && SUCCEEDED(inner->QueryInterface(IID_PPV_ARGS(&list))) &&
+        BindUserData(self, *inner, false, "list::DispatchMesh"))
     {
         list->DispatchMesh(x, y, z);
     }
@@ -2859,6 +3309,7 @@ ListSetComputeRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DES
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->SetComputeRootDescriptorTable(index, handle);
+        NoteRootAddress(self, true, index, handle.ptr);
     }
 }
 
@@ -2948,6 +3399,7 @@ ListSetComputeRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DES
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->SetGraphicsRoot32BitConstants(index, count, data, offset);
+        NoteRootConstants(self, false, index, count, data, offset);
     }
 }
 
@@ -3369,7 +3821,8 @@ uint64_t STDMETHODCALLTYPE ListDriverHint(const StandIn* /*self*/, uint64_t /*fe
     {
         return;
     }
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+        list != nullptr && BindUserData(self, *list, true, "list::Dispatch"))
     {
         list->Dispatch(x, y, z);
     }
@@ -3403,6 +3856,10 @@ uint64_t STDMETHODCALLTYPE ListDriverHint(const StandIn* /*self*/, uint64_t /*fe
         return;
     }
     self->SkipWork = IsUntranslated(pipeline);
+    if (ListBindings* const bindings = BindingsOf(self))
+    {
+        bindings->Pipeline = UserDataOf(pipeline);
+    }
     if (!self->SkipWork)
     {
         list->SetPipelineState(Unwrap<ID3D12PipelineState>(pipeline));
@@ -3439,6 +3896,7 @@ uint64_t STDMETHODCALLTYPE ListDriverHint(const StandIn* /*self*/, uint64_t /*fe
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->SetComputeRootSignature(Unwrap<ID3D12RootSignature>(signature));
+        NoteRootSignature(self, true, signature);
     }
 }
 
@@ -3450,6 +3908,7 @@ uint64_t STDMETHODCALLTYPE ListDriverHint(const StandIn* /*self*/, uint64_t /*fe
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->SetComputeRoot32BitConstants(index, count, data, offset);
+        NoteRootConstants(self, true, index, count, data, offset);
     }
 }
 
@@ -3461,6 +3920,42 @@ ListSetComputeRootUnorderedAccessView(const StandIn* self, UINT index, D3D12_GPU
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->SetComputeRootUnorderedAccessView(index, DesktopAddress(address));
+        NoteRootAddress(self, true, index, address);
+    }
+}
+
+// list slots 37 and 38: SetComputeRoot32BitConstant and SetGraphicsRoot32BitConstant (desktop 33 and 34), placed
+// as the documented methods around them are.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListSetComputeRoot32BitConstant(const StandIn* self, UINT index,
+                                                                                UINT value, UINT offset) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->SetComputeRoot32BitConstant(index, value, offset);
+        NoteRootConstants(self, true, index, 1, &value, offset);
+    }
+}
+
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListSetGraphicsRoot32BitConstant(const StandIn* self, UINT index,
+                                                                                 UINT value, UINT offset) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->SetGraphicsRoot32BitConstant(index, value, offset);
+        NoteRootConstants(self, false, index, 1, &value, offset);
+    }
+}
+
+// list slots 41 to 46: the root CBV, SRV and UAV setters (desktop 37 to 42), compute then graphics for each.
+// Observed: slot 44 (graphics SRV) as (0, an address below 4 GiB) in a retail title's frames.
+template <void (STDMETHODCALLTYPE ID3D12GraphicsCommandList::*Set)(UINT, D3D12_GPU_VIRTUAL_ADDRESS), bool Compute>
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListSetRootView(const StandIn* self, UINT index,
+                                                                D3D12_GPU_VIRTUAL_ADDRESS address) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        (list->*Set)(index, DesktopAddress(address));
+        NoteRootAddress(self, Compute, index, address);
     }
 }
 
@@ -3496,7 +3991,16 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
 [[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE AllocatorReset(const StandIn* self) noexcept
 {
     auto* const allocator = InnerAs<ID3D12CommandAllocator>(self);
-    return allocator == nullptr ? E_NOTIMPL : allocator->Reset();
+    if (allocator == nullptr)
+    {
+        return E_NOTIMPL;
+    }
+    const HRESULT result = allocator->Reset();
+    if (SUCCEEDED(result) && self->Pool)
+    {
+        self->Pool->Reset();
+    }
+    return result;
 }
 
 // list slot 10: Reset (desktop slot). Observed as (allocator stand-in, pipeline-state stand-in).
@@ -3514,6 +4018,7 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
         self->Commands->CpuWrites.clear();
     }
     self->SkipWork = IsUntranslated(pipeline);
+    ResetBindings(self, allocator, pipeline);
     return list->Reset(Unwrap<ID3D12CommandAllocator>(allocator), Unwrap<ID3D12PipelineState>(pipeline));
 }
 
@@ -3617,6 +4122,17 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
     std::ranges::transform(std::span(heaps, count), desktop.begin(),
                            [](ID3D12DescriptorHeap* heap) noexcept { return Unwrap<ID3D12DescriptorHeap>(heap); });
     list->SetDescriptorHeaps(count, desktop.data());
+    if (ListBindings* const bindings = BindingsOf(self))
+    {
+        bindings->Views.reset();
+        for (const void* const heap : std::span(heaps, count))
+        {
+            if (IsStandIn(heap) && static_cast<const StandIn*>(heap)->ViewTableGpu)
+            {
+                bindings->Views = static_cast<const StandIn*>(heap)->ViewTableGpu;
+            }
+        }
+    }
 }
 
 // list slot 34: SetGraphicsRootSignature (desktop 30). Observed with the root-signature stand-in.
@@ -3626,6 +4142,7 @@ constexpr D3D12_RESOURCE_STATES DesktopState(D3D12_RESOURCE_STATES state) noexce
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->SetGraphicsRootSignature(Unwrap<ID3D12RootSignature>(signature));
+        NoteRootSignature(self, false, signature);
     }
 }
 
@@ -3636,6 +4153,7 @@ ListSetGraphicsRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DE
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
     {
         list->SetGraphicsRootDescriptorTable(index, handle);
+        NoteRootAddress(self, false, index, handle.ptr);
     }
 }
 
@@ -3714,6 +4232,48 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
     }
 }
 
+// list slot 23: OMSetBlendFactor (desktop slot). Observed with factors of 1.0.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListOMSetBlendFactor(const StandIn* self, const FLOAT* factor) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->OMSetBlendFactor(factor);
+    }
+}
+
+// list slot 24: OMSetStencilRef (desktop slot). Observed as (0).
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListOMSetStencilRef(const StandIn* self, UINT reference) noexcept
+{
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    {
+        list->OMSetStencilRef(reference);
+    }
+}
+
+// list slot 47: IASetIndexBuffer (desktop 43). Observed with a null view; a view's address is translated, as
+// IASetVertexBuffers' are.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListIASetIndexBuffer(const StandIn* self,
+                                                                     const D3D12_INDEX_BUFFER_VIEW* view) noexcept
+{
+    auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+    if (list == nullptr)
+    {
+        return;
+    }
+    if (view == nullptr)
+    {
+        list->IASetIndexBuffer(nullptr);
+        return;
+    }
+    D3D12_INDEX_BUFFER_VIEW desktop = *view;
+    desktop.BufferLocation = DesktopAddress(view->BufferLocation);
+    if (desktop.BufferLocation == 0)
+    {
+        desktop.SizeInBytes = 0;
+    }
+    list->IASetIndexBuffer(&desktop);
+}
+
 // list slot 20: IASetPrimitiveTopology (desktop slot). Observed as (4, triangle list).
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListIASetPrimitiveTopology(const StandIn* self,
                                                                            D3D12_PRIMITIVE_TOPOLOGY topology) noexcept
@@ -3753,9 +4313,26 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
     {
         return;
     }
-    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self))
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+        list != nullptr && BindUserData(self, *list, false, "list::DrawInstanced"))
     {
         list->DrawInstanced(vertices, instances, firstVertex, firstInstance);
+    }
+}
+
+// list slot 13: DrawIndexedInstanced (desktop slot), next to DrawInstanced.
+[[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListDrawIndexedInstanced(const StandIn* self, UINT indices,
+                                                                         UINT instances, UINT firstIndex,
+                                                                         INT baseVertex, UINT firstInstance) noexcept
+{
+    if (SkipsWork(self, "list::DrawIndexedInstanced"))
+    {
+        return;
+    }
+    if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
+        list != nullptr && BindUserData(self, *list, false, "list::DrawIndexedInstanced"))
+    {
+        list->DrawIndexedInstanced(indices, instances, firstIndex, baseVertex, firstInstance);
     }
 }
 
@@ -3942,6 +4519,9 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(10) = AsSlot(&ListReset);
         table.at(12) = AsSlot(&ListDrawInstanced);
         table.at(20) = AsSlot(&ListIASetPrimitiveTopology);
+        table.at(23) = AsSlot(&ListOMSetBlendFactor);
+        table.at(24) = AsSlot(&ListOMSetStencilRef);
+        table.at(47) = AsSlot(&ListIASetIndexBuffer);
         table.at(21) = AsSlot(&ListRSSetViewports);
         table.at(22) = AsSlot(&ListRSSetScissorRects);
         table.at(26) = AsSlot(&ListResourceBarrier);
@@ -3983,6 +4563,14 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(33) = AsSlot(&ListSetComputeRootSignature);
         table.at(39) = AsSlot(&ListSetComputeRoot32BitConstants);
         table.at(45) = AsSlot(&ListSetComputeRootUnorderedAccessView);
+        table.at(13) = AsSlot(&ListDrawIndexedInstanced);
+        table.at(37) = AsSlot(&ListSetComputeRoot32BitConstant);
+        table.at(38) = AsSlot(&ListSetGraphicsRoot32BitConstant);
+        table.at(41) = AsSlot(&ListSetRootView<&ID3D12GraphicsCommandList::SetComputeRootConstantBufferView, true>);
+        table.at(42) = AsSlot(&ListSetRootView<&ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView, false>);
+        table.at(43) = AsSlot(&ListSetRootView<&ID3D12GraphicsCommandList::SetComputeRootShaderResourceView, true>);
+        table.at(44) = AsSlot(&ListSetRootView<&ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView, false>);
+        table.at(46) = AsSlot(&ListSetRootView<&ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView, false>);
     }
     else if (kind == Kind::Queue)
     {

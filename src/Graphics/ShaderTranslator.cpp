@@ -79,6 +79,9 @@ ShaderTranslation FromNativeCode(std::span<const std::byte> container)
     case kCompute:
         options.Stage = ShaderStage::Compute;
         options.ThreadGroup = native->ThreadGroup;
+        // COMPUTE_PGM_RSRC2: the user SGPR count in bits 1-5, the group ID components enabled in bits 7-9.
+        options.UserSgprs = (native->ComputeResources >> 1) & 0x1F;
+        options.GroupIds = (native->ComputeResources >> 7) & 7;
         if (std::ranges::any_of(options.ThreadGroup, [](uint32_t size) noexcept { return size == 0; }))
         {
             return Failure("the compute shader's thread group size can't be read");

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <functional>
 #include <map>
 #include <set>
 #include <string_view>
@@ -9,6 +10,7 @@
 #include <utility>
 
 #include "Graphics/Rdna2.h"
+#include "Graphics/ShaderMemory.h"
 
 // RDNA2 machine code to HLSL. Instruction semantics follow AMD's public RDNA2 ISA reference guide.
 //
@@ -210,6 +212,116 @@ uint SdwaDst(uint r, uint old, uint sel, uint unused)
     return v;
 }
 )";
+
+// Title GPU memory (ShaderMemory): a page table maps 64 KiB pages to raw views over unified memory.
+std::string MemoryPreamble()
+{
+    return std::format(R"(
+RWByteAddressBuffer g_memory[{0}] : register(u0, space{1});
+ByteAddressBuffer g_pages : register(t0, space{1});
+cbuffer OpenEraUserData : register(b0, space{1}) {{ uint2 g_userData; }};
+// The view and offset of an address, without branches: an unmapped page's entry is 0, view 0 is null.
+uint2 Locate(uint64_t a)
+{{
+    uint root = uint(a >> 32);
+    uint leaf = g_pages.Load(min(root, {2}u - 1u) * 4u);
+    leaf = root < {2}u ? leaf : 0u;
+    uint e = g_pages.Load(({2}u + (max(leaf, 1u) - 1u) * {3}u + ((uint(a) >> 16) & 0xFFFFu)) * 4u);
+    e = leaf != 0u ? e : 0u;
+    return uint2(e >> {4}, ((e & {5}u) << 16) | (uint(a) & 0xFFFCu));
+}}
+uint MemLoad(uint64_t a)
+{{
+    uint2 l = Locate(a);
+    return g_memory[NonUniformResourceIndex(l.x)].Load(l.y);
+}}
+void MemStore(uint64_t a, uint d, uint mask)
+{{
+    uint2 l = Locate(a);
+    if (mask == 0xFFFFFFFFu) {{ g_memory[NonUniformResourceIndex(l.x)].Store(l.y, d); return; }}
+    uint p;
+    g_memory[NonUniformResourceIndex(l.x)].InterlockedAnd(l.y, ~mask, p);
+    g_memory[NonUniformResourceIndex(l.x)].InterlockedOr(l.y, d & mask, p);
+}}
+uint MemAtomic(uint op, uint64_t a, uint d, uint c)
+{{
+    uint2 l = Locate(a);
+    uint v = l.x;
+    uint o = l.y;
+    uint r = 0u;
+    int s = 0;
+    switch (op)
+    {{
+    case 0u: g_memory[NonUniformResourceIndex(v)].InterlockedExchange(o, d, r); break;
+    case 1u: g_memory[NonUniformResourceIndex(v)].InterlockedCompareExchange(o, c, d, r); break;
+    case 2u: g_memory[NonUniformResourceIndex(v)].InterlockedAdd(o, d, r); break;
+    case 3u: g_memory[NonUniformResourceIndex(v)].InterlockedAdd(o, 0u - d, r); break;
+    case 4u: g_memory[NonUniformResourceIndex(v)].InterlockedMin(o, int(d), s); r = uint(s); break;
+    case 5u: g_memory[NonUniformResourceIndex(v)].InterlockedMin(o, d, r); break;
+    case 6u: g_memory[NonUniformResourceIndex(v)].InterlockedMax(o, int(d), s); r = uint(s); break;
+    case 7u: g_memory[NonUniformResourceIndex(v)].InterlockedMax(o, d, r); break;
+    case 8u: g_memory[NonUniformResourceIndex(v)].InterlockedAnd(o, d, r); break;
+    case 9u: g_memory[NonUniformResourceIndex(v)].InterlockedOr(o, d, r); break;
+    default: g_memory[NonUniformResourceIndex(v)].InterlockedXor(o, d, r); break;
+    }}
+    return r;
+}}
+)",
+                       ShaderMemory::kViews, ShaderMemory::kSpace, ShaderMemory::kRootEntries,
+                       ShaderMemory::kLeafEntries, ShaderMemory::kWindowBits - ShaderMemory::kPageBits,
+                       (1U << (ShaderMemory::kWindowBits - ShaderMemory::kPageBits)) - 1);
+}
+
+// The atomics MemAtomic does, by the name after "atomic_".
+const std::map<std::string_view, uint32_t>& MemoryAtomics()
+{
+    static const std::map<std::string_view, uint32_t> kAtomics{{"swap", 0}, {"cmpswap", 1}, {"add", 2},  {"sub", 3},
+                                                               {"smin", 4}, {"umin", 5},    {"smax", 6}, {"umax", 7},
+                                                               {"and", 8},  {"or", 9},      {"xor", 10}};
+    return kAtomics;
+}
+
+// Dwords a "..._dword", "..._dwordx2", ... memory access moves; 0 if it isn't one.
+uint32_t MemoryDwords(std::string_view name) noexcept
+{
+    const auto at = name.rfind("_dword");
+    if (at == std::string_view::npos)
+    {
+        return 0;
+    }
+    const std::string_view width = name.substr(at + 6);
+    if (width.empty())
+    {
+        return 1;
+    }
+    static constexpr std::array<std::pair<std::string_view, uint32_t>, 4> kWidths{
+        {{"x2", 2}, {"x3", 3}, {"x4", 4}, {"x8", 8}}};
+    for (const auto& entry : kWidths)
+    {
+        if (width == entry.first)
+        {
+            return entry.second;
+        }
+    }
+    return width == "x16" ? 16 : 0;
+}
+
+// Whether a buffer or global operation (the name after "buffer_" or "global_") is translated.
+bool IsVectorMemory(std::string_view op)
+{
+    if (op.starts_with("atomic_"))
+    {
+        return MemoryAtomics().contains(op.substr(7));
+    }
+    if (op.starts_with("load_dword") || op.starts_with("store_dword"))
+    {
+        const uint32_t count = MemoryDwords(op);
+        return count != 0 && count <= 4;
+    }
+    static constexpr std::array<std::string_view, 6> kNarrow{"load_ubyte",  "load_sbyte", "load_ushort",
+                                                             "load_sshort", "store_byte", "store_short"};
+    return std::ranges::find(kNarrow, op) != kNarrow.end();
+}
 
 uint32_t Bits(uint32_t word, uint32_t offset, uint32_t count) noexcept
 {
@@ -625,6 +737,12 @@ private:
     void EmitVintrp(const Decoded& decoded);
     void EmitExport(const Decoded& decoded);
     void EmitDs(const Decoded& decoded);
+    void EmitSmem(const Decoded& decoded);
+    void EmitMubuf(const Decoded& decoded);
+    void EmitGlobal(const Decoded& decoded);
+    // A buffer or global operation `op` at `a` (a uint64_t in scope), its dword `i` in range where `inRange(i)`.
+    void EmitVectorMemory(std::string_view op, uint32_t data, uint32_t vdst, bool returns,
+                          const std::function<std::string(uint32_t)>& inRange);
     bool EmitValuSpecial(std::string_view name, const ValuForm& form);
     void EmitValuOp(std::string_view name, const ValuOp& op, const ValuForm& form);
     void EmitCompare(const Compare& compare, const ValuForm& form);
@@ -635,6 +753,7 @@ private:
     const Decoded* m_current = nullptr;
     bool m_wave64 = false;
     bool m_usesLds = false;
+    bool m_usesMemory = false;
     std::string m_body;
     size_t m_indent = 0;
     std::set<std::string> m_unsupported;
@@ -2141,6 +2260,181 @@ std::optional<uint32_t> Translator::EmitSopp(const Decoded& decoded, uint32_t ne
     return std::nullopt;
 }
 
+[[gsl::suppress("type.1")]] void Translator::EmitSmem(const Decoded& decoded)
+{
+    const std::string_view name = decoded.Name;
+    if (name == "s_dcache_inv" || name == "s_gl1_inv")
+    {
+        return;
+    }
+    const bool buffer = name.starts_with("s_buffer_load_dword");
+    const uint32_t count = MemoryDwords(name);
+    if ((!buffer && !name.starts_with("s_load_dword")) || count == 0)
+    {
+        Unsupported(name);
+        return;
+    }
+    m_usesMemory = true;
+    const auto words = decoded.Instruction.Words;
+    const uint32_t first = words.front();
+    const uint32_t second = words.subspan(1).front();
+    const uint32_t base = Bits(first, 0, 6) * 2;
+    const uint32_t sdata = Bits(first, 6, 7);
+    // A 21-bit signed offset, and an SGPR added to it unless it's null.
+    const auto offset = static_cast<int32_t>(Bits(second, 0, 21) << 11) >> 11;
+    const std::string soffset = Source(Bits(second, 25, 7), Width::B32);
+    if (buffer)
+    {
+        // A buffer descriptor in four SGPRs: loads past its size read zero.
+        Line(std::format("{{ uint d1 = {}; uint stride = (d1 >> 16) & 0x3FFFu; uint limit = stride == 0u ? {} : {} * "
+                         "stride; uint off = {}u + {}; uint64_t a = U64({}, d1 & 0xFFFFu) + uint64_t(off);",
+                         Sgpr(base + 1), Sgpr(base + 2), Sgpr(base + 2), static_cast<uint32_t>(offset), soffset,
+                         Sgpr(base)));
+    }
+    else
+    {
+        Line(std::format("{{ uint64_t a = U64({}, {}) + uint64_t(int64_t({})) + uint64_t({});", Sgpr(base),
+                         Sgpr(base + 1), offset, soffset));
+    }
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        Line(buffer ? std::format("uint r{0} = off + {1}u < limit ? MemLoad(a + {1}u) : 0u;", index, index * 4)
+                    : std::format("uint r{0} = MemLoad(a + {1}u);", index, index * 4));
+    }
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        WriteScalar(sdata + index, std::format("r{}", index));
+    }
+    Line("}");
+}
+
+void Translator::EmitVectorMemory(std::string_view op, uint32_t data, uint32_t vdst, bool returns,
+                                  const std::function<std::string(uint32_t)>& inRange)
+{
+    m_usesMemory = true;
+    if (op.starts_with("atomic_"))
+    {
+        Line(std::format("{{ uint o = 0u; if (act && ({})) {{ o = MemAtomic({}u, a, {}, {}); }}", inRange(0),
+                         MemoryAtomics().at(op.substr(7)), Vgpr(data),
+                         op == "atomic_cmpswap" ? Vgpr(data + 1) : std::string("0u")));
+        if (returns)
+        {
+            WriteVector(vdst, "o");
+        }
+        Line("}");
+        return;
+    }
+    if (op.starts_with("load_dword"))
+    {
+        const uint32_t count = MemoryDwords(op);
+        Line("{");
+        for (uint32_t index = 0; index < count; ++index)
+        {
+            Line(std::format("uint r{0} = ({1}) ? MemLoad(a + {2}u) : 0u;", index, inRange(index), index * 4));
+        }
+        for (uint32_t index = 0; index < count; ++index)
+        {
+            WriteVector(vdst + index, std::format("r{}", index));
+        }
+        Line("}");
+        return;
+    }
+    if (op.starts_with("store_dword"))
+    {
+        for (uint32_t index = 0; index < MemoryDwords(op); ++index)
+        {
+            Line(std::format("if (act && ({})) {{ MemStore(a + {}u, {}, 0xFFFFFFFFu); }}", inRange(index), index * 4,
+                             Vgpr(data + index)));
+        }
+        return;
+    }
+    // Bytes and halves, within the dword they're in.
+    const bool half = op.ends_with("short");
+    if (op.starts_with("store_"))
+    {
+        Line(std::format("if (act && ({})) {{ uint sh = (uint(a) & {}u) * 8u; MemStore(a, {} << sh, {}u << sh); }}",
+                         inRange(0), half ? 2 : 3, Vgpr(data), half ? 0xFFFF : 0xFF));
+        return;
+    }
+    const uint32_t bits = half ? 16 : 8;
+    Line(std::format("{{ uint w = ({}) ? MemLoad(a) : 0u; uint sh = (uint(a) & {}u) * 8u;", inRange(0), half ? 2 : 3));
+    WriteVector(vdst, op.at(5) == 's' ? std::format("uint(int(w << ({}u - sh)) >> {})", 32 - bits, 32 - bits)
+                                      : std::format("(w >> sh) & {}u", (1U << bits) - 1));
+    Line("}");
+}
+
+void Translator::EmitMubuf(const Decoded& decoded)
+{
+    const std::string_view name = decoded.Name;
+    if (name == "buffer_gl0_inv" || name == "buffer_gl1_inv")
+    {
+        return;
+    }
+    const auto words = decoded.Instruction.Words;
+    const uint32_t first = words.front();
+    const uint32_t second = words.subspan(1).front();
+    const std::string_view op = name.substr(7);
+    const bool lds = Bits(first, 16, 1) != 0;
+    if (lds || !IsVectorMemory(op))
+    {
+        Unsupported(name);
+        return;
+    }
+    const uint32_t offset = Bits(first, 0, 12);
+    const bool offen = Bits(first, 12, 1) != 0;
+    const bool idxen = Bits(first, 13, 1) != 0;
+    const bool glc = Bits(first, 14, 1) != 0;
+    const uint32_t vaddr = Bits(second, 0, 8);
+    const uint32_t vdata = Bits(second, 8, 8);
+    const uint32_t resource = Bits(second, 16, 5) * 4;
+    const std::string soffset = Source(Bits(second, 24, 8), Width::B32);
+    // A buffer descriptor: base address, stride and record count. Structured (indexed) accesses are in range
+    // below the record count, raw ones below as many bytes.
+    Line(std::format("{{ uint d1 = {}; uint stride = (d1 >> 16) & 0x3FFFu; uint records = {}; uint index = {}; "
+                     "uint off = {} + {}u;",
+                     Sgpr(resource + 1), Sgpr(resource + 2), idxen ? Vgpr(vaddr) : std::string("0u"),
+                     offen ? Vgpr(vaddr + (idxen ? 1 : 0)) : std::string("0u"), offset));
+    Line(std::format("uint64_t a = U64({}, d1 & 0xFFFFu) + uint64_t({}) + uint64_t(off) + uint64_t(index) * "
+                     "uint64_t(stride);",
+                     Sgpr(resource), soffset));
+    EmitVectorMemory(
+        op, vdata, vdata, glc, [idxen](uint32_t dword)
+        { return idxen ? std::string("index < records") : std::format("off + {}u < records", dword * 4); });
+    Line("}");
+}
+
+[[gsl::suppress("type.1")]] void Translator::EmitGlobal(const Decoded& decoded)
+{
+    const std::string_view name = decoded.Name;
+    const auto words = decoded.Instruction.Words;
+    const uint32_t first = words.front();
+    const uint32_t second = words.subspan(1).front();
+    const std::string_view op = name.substr(7);
+    if (Bits(first, 13, 1) != 0 || !IsVectorMemory(op))
+    {
+        Unsupported(name);
+        return;
+    }
+    const auto offset = static_cast<int32_t>(Bits(first, 0, 12) << 20) >> 20;
+    const bool glc = Bits(first, 16, 1) != 0;
+    const uint32_t vaddr = Bits(second, 0, 8);
+    const uint32_t saddr = Bits(second, 16, 7);
+    // A 64-bit VGPR address, or an SGPR pair plus a 32-bit VGPR offset.
+    std::string address;
+    if (saddr == kNull)
+    {
+        address = std::format("U64({}, {})", Vgpr(vaddr), Vgpr(vaddr + 1));
+    }
+    else
+    {
+        const auto [lo, hi] = Source64(saddr, Width::B64);
+        address = std::format("U64({}, {}) + uint64_t({})", lo, hi, Vgpr(vaddr));
+    }
+    Line(std::format("{{ uint64_t a = {} + uint64_t(int64_t({}));", address, offset));
+    EmitVectorMemory(op, Bits(second, 8, 8), Bits(second, 24, 8), glc, [](uint32_t) { return std::string("true"); });
+    Line("}");
+}
+
 std::optional<uint32_t> Translator::Emit(const Decoded& decoded, uint32_t next)
 {
     m_current = &decoded;
@@ -2179,8 +2473,17 @@ std::optional<uint32_t> Translator::Emit(const Decoded& decoded, uint32_t next)
     case Rdna2Encoding::Ds:
         EmitDs(decoded);
         return std::nullopt;
+    case Rdna2Encoding::Smem:
+        EmitSmem(decoded);
+        return std::nullopt;
+    case Rdna2Encoding::Mubuf:
+        EmitMubuf(decoded);
+        return std::nullopt;
+    case Rdna2Encoding::FlatGlobal:
+        EmitGlobal(decoded);
+        return std::nullopt;
     default:
-        // Memory: scalar and buffer loads, images, flat, global and scratch. Their resources aren't bound yet.
+        // Images, typed buffers, flat and scratch.
         Unsupported(decoded.Name);
         return std::nullopt;
     }
@@ -2284,9 +2587,42 @@ HlslShader Translator::Run()
         for (uint32_t index = 0; index < 3; ++index)
         {
             m_vgprs.insert(index);
-            m_sgprs.insert(m_options.UserSgprs + index);
         }
         break;
+    }
+    // User SGPRs the code reads come from the draw's user data; a compute shader's group ID follows them.
+    const uint32_t userSgprs =
+        m_options.Stage == ShaderStage::Compute ? std::min(m_options.UserSgprs, kUserSgprs) : kUserSgprs;
+    std::string prologue;
+    for (const uint32_t index : m_sgprs)
+    {
+        if (index < userSgprs)
+        {
+            m_usesMemory = true;
+            prologue += std::format("    s{} = MemLoad(userData + {}u);\n", index, index * 4);
+        }
+    }
+    if (!prologue.empty())
+    {
+        prologue = std::format("    uint64_t userData = U64(g_userData.x, g_userData.y) + {}u;\n",
+                               UserDataOffset(m_options.Stage)) +
+                   prologue;
+    }
+    if (m_options.Stage == ShaderStage::Compute)
+    {
+        uint32_t next = m_options.UserSgprs;
+        for (uint32_t index = 0; index < 3; ++index)
+        {
+            if (((m_options.GroupIds >> index) & 1U) != 0)
+            {
+                m_sgprs.insert(next);
+                prologue += std::format("    s{} = groupId.{};\n", next++, std::string_view{"xyz"}.at(index));
+            }
+        }
+    }
+    if (m_usesMemory)
+    {
+        source += MemoryPreamble();
     }
     // Pixel shaders with untranslated instructions show it.
     const bool fallback = m_options.Stage == ShaderStage::Pixel && !m_unsupported.empty();
@@ -2314,15 +2650,11 @@ HlslShader Translator::Run()
         break;
     case ShaderStage::Compute:
         source += "    v0 = threadId.x;\n    v1 = threadId.y;\n    v2 = threadId.z;\n";
-        for (uint32_t index = 0; index < 3; ++index)
-        {
-            source +=
-                std::format("    s{} = groupId.{};\n", m_options.UserSgprs + index, std::string_view{"xyz"}.at(index));
-        }
         break;
     default:
         break;
     }
+    source += prologue;
     source +=
         std::format("    uint pc = 0u;\n    uint steps = 0u;\n    [loop] while (pc != {}u && steps < {}u)\n    {{\n"
                     "        steps++;\n        switch (pc)\n        {{\n",

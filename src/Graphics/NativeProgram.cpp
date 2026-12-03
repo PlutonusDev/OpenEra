@@ -31,6 +31,11 @@ constexpr size_t kCodeBase = 0x10;
 constexpr uint32_t kLargestBlock = 64U << 20;
 // Where an FSSM block gives a compute shader's thread group size.
 constexpr size_t kThreadGroupOffset = 0x13C;
+constexpr size_t kComputeResourcesOffset = 0x138;
+// Where it gives its user data table's offset (64-bit, from kCodeBase) and entry count.
+constexpr size_t kUserDataOffset = 0xE8;
+constexpr size_t kUserDataCount = 0xF8;
+constexpr uint32_t kLargestUserData = 4096;
 
 std::optional<std::span<const std::byte>> CompressedProgram(std::span<const std::byte> dxilPart) noexcept
 {
@@ -87,13 +92,33 @@ std::optional<NativeProgram> ReadNativeProgram(std::span<const std::byte> contai
         return std::nullopt;
     }
     NativeProgram native{.ProgramVersion = program->ProgramVersion,
-                         .Code = std::vector<uint32_t>(static_cast<size_t>(*size) / sizeof(uint32_t))};
+                         .Code = std::vector<uint32_t>(static_cast<size_t>(*size) / sizeof(uint32_t)),
+                         .ThreadGroup = {},
+                         .ComputeResources = 0,
+                         .UserData = {}};
     const auto code =
         std::span<const std::byte>(block).subspan(kCodeBase + static_cast<size_t>(*offset), static_cast<size_t>(*size));
     std::memcpy(native.Code.data(), code.data(), code.size());
     if (const auto group = ReadAt<std::array<uint32_t, 3>>(block, kThreadGroupOffset))
     {
         native.ThreadGroup = *group;
+    }
+    native.ComputeResources = ReadAt<uint32_t>(block, kComputeResourcesOffset).value_or(0);
+    const auto table = ReadAt<uint64_t>(block, kUserDataOffset);
+    const auto entries = ReadAt<uint32_t>(block, kUserDataCount);
+    if (table && entries && *entries <= kLargestUserData && *table <= available)
+    {
+        for (uint32_t entry = 0; entry < *entries; ++entry)
+        {
+            const auto read = ReadAt<UserDataEntry>(block, kCodeBase + static_cast<size_t>(*table) +
+                                                               (static_cast<size_t>(entry) * sizeof(UserDataEntry)));
+            if (!read)
+            {
+                native.UserData.clear();
+                break;
+            }
+            native.UserData.push_back(*read);
+        }
     }
     return native;
 }
