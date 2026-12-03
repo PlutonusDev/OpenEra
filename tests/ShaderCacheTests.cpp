@@ -83,10 +83,10 @@ TEST_CASE("Native console shaders are told from desktop ones", "[graphics][shade
     CHECK_FALSE(IsNativeShader(desktop));
     CHECK_FALSE(IsNativeShader(Bytes("DXBC")));
     CHECK_FALSE(IsNativeShader({}));
-    // Translating isn't written yet (#55): every shader comes back with the reason.
+    // Native code that doesn't decode, with no DXIL beside it, comes back with the reason.
     const auto translation = TranslateNativeShader(NativeContainer());
     CHECK(translation.Dxil.empty());
-    CHECK(translation.Reason.find("#55") != std::string::npos);
+    CHECK(translation.Reason.find("doesn't decode") != std::string::npos);
 }
 
 TEST_CASE("Shader modes and hashes", "[graphics][shaders]")
@@ -111,7 +111,7 @@ TEST_CASE("The shader cache keeps translated and native shaders on disk", "[grap
     CHECK_FALSE(cache.Find(*hash));
     REQUIRE(cache.Store(*hash, Bytes("dxil")));
     CHECK(cache.Find(*hash) == Bytes("dxil"));
-    CHECK(std::filesystem::exists(folder.Path / "Dxil" / (ToHex(*hash) + ".dxil")));
+    CHECK(std::filesystem::exists(folder.Path / kTranslationFolder / (ToHex(*hash) + ".dxil")));
 
     CHECK(cache.Remember(*hash, native));
     CHECK(cache.Remember(*hash, native)); // Once.
@@ -171,7 +171,7 @@ TEST_CASE("Baking translates remembered shaders and scans title files", "[graphi
     CHECK(result.Untranslated == 2);
     CHECK(result.Translated == 0);
     REQUIRE(result.Reasons.size() == 1);
-    CHECK(result.Reasons.begin()->first.find("#55") != std::string::npos);
+    CHECK(result.Reasons.begin()->first.find("doesn't decode") != std::string::npos);
 
     // A shader translated earlier is left as it is.
     const auto hash = HashShader(NativeContainer(2));

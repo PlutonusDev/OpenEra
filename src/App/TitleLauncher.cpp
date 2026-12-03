@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <tuple>
@@ -19,8 +20,10 @@
 
 #include "App/RunReport.h"
 #include "App/Settings.h"
+#include "App/Splash.h"
 #include "Core/Logger.h"
 #include "Graphics/GraphicsShims.h"
+#include "Kernel/AudioShims.h"
 #include "Kernel/CpuEmulation.h"
 #include "Kernel/ExitShims.h"
 #include "Kernel/GameRuntimeShims.h"
@@ -432,7 +435,8 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
                                    executable->Name, executable->TargetDeviceFamily, ReportTime()));
     if (!Loader::RegisterLoaderShims(session->Shims) ||
         !Graphics::RegisterGraphicsShims(session->Shims, &session->Stubs) ||
-        !Kernel::RegisterGameRuntimeShims(session->Shims, &session->Stubs))
+        !Kernel::RegisterGameRuntimeShims(session->Shims, &session->Stubs) ||
+        !Kernel::RegisterAudioShims(session->Shims))
     {
         result.Error = LaunchError::LoadFailed;
         return result;
@@ -468,6 +472,16 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
                               folder, logger);
     ActiveManagerScope active(manager);
     // From here on title code runs: TLS callbacks and DllMain while loading, then the entry point.
+    // PC builds present to their windows themselves, so only console titles get the splash.
+    std::optional<SplashScreen> splash;
+    if (options.Start && options.Splash &&
+        Kernel::DeviceForFamily(executable->TargetDeviceFamily) != Kernel::DeviceType::Pc)
+    {
+        const std::string& version = options.OpenEraVersion;
+        splash.emplace(SplashStatus(config.Config->DisplayName),
+                       version.empty() ? std::wstring(L"OpenEra")
+                                       : L"OpenEra " + std::wstring(version.begin(), version.end()));
+    }
     CrashReportingScope crashes(logger, session->Stubs);
     const TimerResolutionScope timer;
     if (!timer.Raised())

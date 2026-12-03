@@ -98,6 +98,8 @@ struct GraphicsMemory
                       bool writeCombined) noexcept = nullptr;
     // True if `address` is in graphics memory, with VirtualFree's result in `result`.
     bool (*Free)(void* address, uint64_t size, uint32_t freeType, int& result) noexcept = nullptr;
+    // True if `address` is in graphics memory, which stays committed: what was decommitted is cleared.
+    bool (*Commit)(void* address, uint64_t size) noexcept = nullptr;
 };
 
 void SetGraphicsMemory(GraphicsMemory memory) noexcept;

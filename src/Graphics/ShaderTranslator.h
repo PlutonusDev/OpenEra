@@ -17,9 +17,12 @@ struct ShaderTranslation
 {
     std::vector<std::byte> Dxil;
     std::string Reason;
+    std::string Detail;                   // The compiler's first error, if that's the reason.
+    std::vector<std::string> Unsupported; // Native instructions translated as nothing.
 };
 
-// Translates a native console shader to DXIL that any desktop driver takes. The translator itself is #55;
-// until it lands, every shader comes back untranslated with the reason.
+// Translates a native console shader to DXIL that any desktop driver takes. Shaders that carry DXIL beside
+// their native code, using only DXIL operations, come back as a desktop container of it. Other vertex, pixel
+// and compute shaders have their RDNA2 code recompiled (TranslateRdna2, then the DirectX Shader Compiler).
 [[nodiscard]] ShaderTranslation TranslateNativeShader(std::span<const std::byte> container);
 } // namespace OpenEra::Graphics

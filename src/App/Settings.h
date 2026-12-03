@@ -20,6 +20,7 @@ inline constexpr std::string_view kGpu = "graphics.gpu";
 inline constexpr std::string_view kShaders = "graphics.shaders";
 inline constexpr std::string_view kOverlay = "files.overlay";
 inline constexpr std::string_view kExecutable = "title.executable";
+inline constexpr std::string_view kSplash = "ui.splash";
 } // namespace Setting
 
 // Every setting openera knows, with defaults and descriptions.

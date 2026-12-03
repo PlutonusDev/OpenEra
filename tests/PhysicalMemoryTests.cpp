@@ -44,14 +44,18 @@ TEST_CASE("Physical pages come in clusters and are freed back", "[memory][physic
     }
     PhysicalMemory physical;
     std::array<uint64_t, 70> pages{};
-    // Only whole 2 MiB clusters: 64 of the 70.
+    // Only whole 2 MiB clusters: 64 of the 70. Numbers are 4 KiB frames, 16 to a page.
+    constexpr uint64_t kFrames = PhysicalMemory::kFramesPerPage;
     REQUIRE(physical.Allocate(pages, true) == 64);
     for (size_t index = 1; index < 64; ++index)
     {
-        CHECK(pages.at(index) == (index % 32 == 0 ? pages.at(index) : pages.at(index - 1) + 1));
+        CHECK(pages.at(index) == (index % 32 == 0 ? pages.at(index) : pages.at(index - 1) + kFrames));
     }
-    CHECK(pages.front() % 32 == 0);
+    CHECK(pages.front() % (32 * kFrames) == 0);
     CHECK(physical.AllocatedPages() == 64);
+    // A number that isn't a page's first frame isn't a page.
+    const std::array inside = {pages.front() + 1};
+    CHECK_FALSE(physical.Free(inside));
     CHECK(physical.Free(std::span(pages).first(64)));
     CHECK(physical.AllocatedPages() == 0);
     CHECK_FALSE(physical.Free(std::span(pages).first(1))); // Already free.
@@ -100,6 +104,16 @@ TEST_CASE("Physical pages map at several addresses, and scattered", "[memory][ph
     const std::array two = {pages.at(0), pages.at(1)};
     REQUIRE(physical.MapScatter(addresses, two));
     CHECK(Word(scatter, 0) == 0xC0DE'0001U);
+    CHECK(Word(scatter, k64K) == 0xC0DE'0000U);
+
+    // Page 0 unmaps its entry, as a retail title's page-mapping queue passes it.
+    const std::array<void*, 1> second = {addresses.front()};
+    const std::array none = {uint64_t{0}};
+    REQUIRE(physical.MapScatter(second, none));
+    REQUIRE(VirtualQuery(addresses.front(), &info, sizeof(info)) == sizeof(info));
+    CHECK(info.State == MEM_RESERVE);
+    CHECK(Word(scatter, 0) == 0xC0DE'0001U);
+    REQUIRE(physical.MapScatter(second, std::span(two).first(1)));
     CHECK(Word(scatter, k64K) == 0xC0DE'0000U);
 
     // Unmapping leaves address space again; a misaligned address or an unknown page is refused.

@@ -5,6 +5,8 @@ add_library(OpenEraApp STATIC
     RunReport.cpp
     Settings.h
     Settings.cpp
+    Splash.h
+    Splash.cpp
     TitleLauncher.h
     TitleLauncher.cpp)
 add_library(OpenEra::App ALIAS OpenEraApp)
@@ -29,3 +31,4 @@ target_link_libraries(openera PRIVATE
 target_compile_definitions(openera PRIVATE "OPENERA_VERSION_STRING=\"${OPENERA_VERSION}\"")
 add_custom_command(TARGET openera POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:OpenEraTlsSlot> $<TARGET_FILE_DIR:openera>)
+openera_copy_shader_compiler(openera)

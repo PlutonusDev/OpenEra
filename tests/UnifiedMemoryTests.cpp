@@ -2,11 +2,14 @@
 // CPU and GPU share, on the software adapter so it runs anywhere.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <thread>
 #include <tuple>
+#include <vector>
 
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
@@ -19,6 +22,7 @@
 #include "Graphics/GraphicsShims.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
+#include "Kernel/PhysicalMemory.h"
 #include "Kernel/ShimModule.h"
 #include "Kernel/StubRegistry.h"
 #include "Loader/ModuleManager.h"
@@ -248,15 +252,23 @@ TEST_CASE("Unified memory is shared by the CPU and the GPU", "[graphics][memory]
     CHECK(FAILED(memory.CreatePlacedResource(title + (4 * k64K), Buffer(0x100), D3D12_RESOURCE_STATE_COMMON, nullptr,
                                              view, viewOffset)));
 
-    // VirtualFree: a size or an inner address is refused, decommitting keeps the pages, releasing frees.
+    // VirtualFree: a size or an inner address is refused for a release. Decommitted pages stay mapped for the GPU,
+    // and committing them again clears them, but only them.
     int result = TRUE;
     CHECK(memory.Free(block, k64K, MEM_RELEASE, result));
     CHECK(result == FALSE);
     CHECK(memory.Free(block + k64K, 0, MEM_RELEASE, result));
     CHECK(result == FALSE);
-    CHECK(memory.Free(block, k64K, MEM_DECOMMIT, result));
+    std::ranges::fill(bytes.subspan(0x1000, 0x3000), uint8_t{0x4D});
+    CHECK(memory.Free(block + 0x1000, 0x1000, MEM_DECOMMIT, result));
     CHECK(result == TRUE);
+    CHECK(memory.Translate(title + 0x1000).has_value());
+    CHECK(memory.Commit(block, uint64_t{3} * 0x1000));
     CHECK(bytes.front() == 0xC3);
+    CHECK(std::ranges::all_of(bytes.subspan(0x1000, 0x1000), [](uint8_t value) { return value == 0; }));
+    CHECK(bytes.subspan(0x2000).front() == 0x4D);
+    CHECK(memory.Commit(block + 0x1000, 0x1000)); // Committed already: nothing to clear.
+    CHECK_FALSE(memory.Commit(&result, 4));
     placed.Reset();
     view.Reset();
     CHECK(memory.Free(block, 0, MEM_RELEASE, result));
@@ -271,6 +283,17 @@ TEST_CASE("Unified memory is shared by the CPU and the GPU", "[graphics][memory]
     REQUIRE(aligned != nullptr);
     CHECK(std::bit_cast<uint64_t>(aligned) % k2M == 0);
     CHECK(memory.Free(aligned, 0, MEM_RELEASE, result));
+
+    // The process's own pages (an address limit keeps a block in them) go back to the system when decommitted.
+    auto* const paged = static_cast<uint8_t*>(memory.Allocate(nullptr, 2 * k64K, k64K, uint64_t{1} << 40, false));
+    REQUIRE(paged != nullptr);
+    const std::span pagedBytes(paged, 2 * k64K);
+    std::ranges::fill(pagedBytes, uint8_t{0x77});
+    CHECK(memory.Free(paged, k64K, MEM_DECOMMIT, result));
+    CHECK(memory.Commit(paged, k64K));
+    CHECK(std::ranges::all_of(pagedBytes.first(k64K), [](uint8_t value) { return value == 0; }));
+    CHECK(std::ranges::all_of(pagedBytes.subspan(k64K), [](uint8_t value) { return value == 0x77; }));
+    CHECK(memory.Free(paged, 0, MEM_RELEASE, result));
     CHECK(memory.Stats().Allocations == 0);
 }
 
@@ -609,4 +632,373 @@ TEST_CASE("Blocks larger than one heap are made of parts the CPU sees as one ran
     REQUIRE(VirtualQuery(block, &info, sizeof(info)) == sizeof(info));
     CHECK(info.State == MEM_FREE);
     CHECK(info.RegionSize >= kSize);
+}
+
+TEST_CASE("Unified memory is allocated and freed from many threads at once", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    // Heaps are made and reused memory is cleared without the lock: every block still comes back zeroed and
+    // the GPU still sees it.
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 40;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int thread = 0; thread < kThreads; ++thread)
+    {
+        threads.emplace_back(
+            [&memory, &failures, thread]
+            {
+                for (int round = 0; round < kRounds; ++round)
+                {
+                    // Mostly blocks that share arenas, with one that needs a heap of its own now and then.
+                    const uint64_t size = (round % 13 == 0) ? (20 * k64K * 16) : ((1 + ((thread + round) % 7)) * k64K);
+                    const bool video = (round % 2) == 0;
+                    auto* const block = static_cast<uint8_t*>(memory.Allocate(nullptr, size, k64K, 0, video));
+                    if (block == nullptr)
+                    {
+                        ++failures;
+                        continue;
+                    }
+                    const std::span bytes(block, size);
+                    const bool zeroed = std::ranges::all_of(bytes, [](uint8_t value) { return value == 0; });
+                    const bool visible = memory.Translate(std::bit_cast<uint64_t>(block) + size - 1).has_value();
+                    std::ranges::fill(bytes, static_cast<uint8_t>(thread + 1));
+                    int result = FALSE;
+                    const bool freed = memory.Free(block, 0, MEM_RELEASE, result) && result == TRUE;
+                    failures += zeroed && visible && freed ? 0 : 1;
+                }
+            });
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+    CHECK(failures.load() == 0);
+    CHECK(memory.Stats().Allocations == 0);
+}
+
+namespace
+{
+// The unified memory a test's physical pages report to: observers are plain functions.
+UnifiedMemory*& PhysicalTarget() noexcept
+{
+    static UnifiedMemory* target = nullptr;
+    return target;
+}
+
+OpenEra::Kernel::PhysicalMemory::GpuObserver ObserverFor(UnifiedMemory& memory)
+{
+    PhysicalTarget() = &memory;
+    return {.SectionAdded = [](void* view, uint64_t bytes) noexcept { PhysicalTarget()->AddSection(view, bytes); },
+            .SectionRemoved = [](void* view) noexcept { PhysicalTarget()->RemoveSection(view); },
+            .Mapped = [](uint64_t address, uint64_t bytes, const void* backing) noexcept
+            { PhysicalTarget()->MapPhysical(address, bytes, backing); }};
+}
+} // namespace
+
+TEST_CASE("Physical pages are GPU-visible where they're mapped", "[graphics][memory]")
+{
+    using OpenEra::Kernel::PhysicalMemory;
+    const auto device = WarpDevice();
+    if (!device || !PhysicalMemory::Supported())
+    {
+        SKIP("no Direct3D 12 software adapter or placeholders");
+    }
+    // Declared first, so the pages' sections leave it before it goes.
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    PhysicalMemory physical;
+    Copier copier(*device.Get());
+
+    // A cluster mapped before the observer is set is replayed to it.
+    std::array<uint64_t, PhysicalMemory::kClusterPages> pages{};
+    REQUIRE(physical.Allocate(pages, true) == pages.size());
+    auto* const base = static_cast<uint8_t*>(physical.Reserve(2 * k2M, k64K, false, 0));
+    REQUIRE(base != nullptr);
+    const auto title = std::bit_cast<uint64_t>(base);
+    REQUIRE(physical.Map(base, pages.size(), pages));
+    CHECK_FALSE(memory.Translate(title).has_value());
+    physical.SetGpuObserver(ObserverFor(memory));
+    REQUIRE(memory.Translate(title).has_value());
+    CHECK(memory.Stats().PhysicalBytes == k2M);
+    CHECK(memory.Stats().Allocations == 0);
+
+    // Consecutive pages are one GPU range, so a buffer can be placed across them.
+    CHECK(*memory.Translate(title + (5 * k64K) + 0x40) == *memory.Translate(title) + (5 * k64K) + 0x40);
+    ComPtr<ID3D12Resource> placed;
+    uint64_t offset = 0;
+    REQUIRE(SUCCEEDED(
+        memory.CreatePlacedResource(title, Buffer(k2M), D3D12_RESOURCE_STATE_COMMON, nullptr, placed, offset)));
+    CHECK(placed->GetGPUVirtualAddress() + offset == *memory.Translate(title));
+
+    // The GPU reads what the CPU wrote, across a page boundary.
+    const std::span bytes(base, 2 * k2M);
+    std::ranges::fill(bytes.subspan(k64K - 0x80, 0x100), uint8_t{0xA7});
+    const auto readback = Committed(*device.Get(), D3D12_HEAP_TYPE_READBACK, 0x100, D3D12_RESOURCE_STATE_COPY_DEST);
+    copier.Copy(*readback.Get(), 0, *placed.Get(), offset + k64K - 0x80, 0x100);
+    void* seen = nullptr;
+    REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &seen)));
+    CHECK(std::ranges::all_of(std::span(static_cast<const uint8_t*>(seen), 0x100),
+                              [](uint8_t value) { return value == 0xA7; }));
+    readback->Unmap(0, nullptr);
+
+    // A page mapped a second time is the same memory: the GPU's write shows through both addresses.
+    REQUIRE(physical.Map(bytes.subspan(k2M).data(), 1, std::span(pages).first(1)));
+    REQUIRE(memory.Translate(title + k2M).has_value());
+    const auto upload = Committed(*device.Get(), D3D12_HEAP_TYPE_UPLOAD, 0x100, D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* filled = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &filled)));
+    std::memset(filled, 0x5E, 0x100);
+    upload->Unmap(0, nullptr);
+    copier.Copy(*placed.Get(), offset, *upload.Get(), 0, 0x100);
+    CHECK(bytes.front() == 0x5E);
+    CHECK(bytes.subspan(k2M + 0xFF).front() == 0x5E);
+
+    // Unmapping and releasing take the GPU's view away too.
+    placed.Reset();
+    REQUIRE(physical.Map(bytes.subspan(k2M).data(), 1, {}));
+    CHECK_FALSE(memory.Translate(title + k2M).has_value());
+    REQUIRE(physical.Release(base));
+    CHECK_FALSE(memory.Translate(title).has_value());
+    CHECK(memory.Stats().PhysicalBytes == 0);
+    CHECK(physical.Free(pages));
+}
+
+namespace
+{
+// The unified memory a test's graphics memory shims use: hooks are plain functions.
+UnifiedMemory*& GraphicsTarget() noexcept
+{
+    static UnifiedMemory* target = nullptr;
+    return target;
+}
+
+void UseGraphicsMemory(UnifiedMemory* memory) noexcept
+{
+    GraphicsTarget() = memory;
+    if (memory == nullptr)
+    {
+        OpenEra::Kernel::SetGraphicsMemory({});
+        return;
+    }
+    OpenEra::Kernel::SetGraphicsMemory(
+        {.Allocate = [](void* address, uint64_t size, uint64_t alignment, uint64_t limit, bool writeCombined) noexcept
+         { return GraphicsTarget()->Allocate(address, size, alignment, limit, writeCombined); },
+         .Free = [](void* address, uint64_t size, uint32_t freeType, int& result) noexcept
+         { return GraphicsTarget()->Free(address, size, freeType, result); },
+         .Commit = [](void* address, uint64_t size) noexcept { return GraphicsTarget()->Commit(address, size); }});
+}
+
+// Whether the GPU reads `bytes` of `value` at title address `title`.
+bool GpuReads(UnifiedMemory& memory, ID3D12Device& device, uint64_t title, uint64_t bytes, uint8_t value)
+{
+    const auto buffer = memory.BufferAt(title, bytes);
+    if (!buffer)
+    {
+        return false;
+    }
+    Copier copier(device);
+    const auto readback = Committed(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+    copier.Copy(*readback.Get(), 0, *buffer->Buffer.Get(), buffer->Offset, bytes);
+    void* seen = nullptr;
+    REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &seen)));
+    const bool same = std::ranges::all_of(std::span(static_cast<const uint8_t*>(seen), bytes),
+                                          [value](uint8_t byte) { return byte == value; });
+    readback->Unmap(0, nullptr);
+    return same;
+}
+} // namespace
+
+TEST_CASE("Graphics memory reserved and committed in separate calls is GPU-visible", "[graphics][memory]")
+{
+    const auto device = WarpDevice();
+    if (!device)
+    {
+        SKIP("no Direct3D 12 software adapter");
+    }
+    OpenEra::Kernel::ShimRegistry shims;
+    REQUIRE(OpenEra::Loader::RegisterLoaderShims(shims));
+    const auto xmem = shims.Resolve("xmem.dll", "XMemVirtualAlloc");
+    const auto free = shims.Resolve("kernel32.dll", "VirtualFree");
+    const auto alloc = shims.Resolve("kernel32.dll", "VirtualAlloc");
+    REQUIRE((xmem && free && alloc));
+    auto* const virtualAlloc =
+        OpenEra::Kernel::FromShimProc<LPVOID WINAPI(LPVOID, SIZE_T, DWORD, ULONG64, DWORD)>(xmem->Export->Proc);
+    auto* const virtualFree = OpenEra::Kernel::FromShimProc<BOOL WINAPI(LPVOID, SIZE_T, DWORD)>(free->Export->Proc);
+    auto* const plainAlloc =
+        OpenEra::Kernel::FromShimProc<LPVOID WINAPI(LPVOID, SIZE_T, DWORD, DWORD)>(alloc->Export->Proc);
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    UseGraphicsMemory(&memory);
+
+    // As a retail title reserves its graphics memory: 64 KiB pages, reserved only, GPU read-write.
+    constexpr uint64_t kReserved = uint64_t{64} << 20;
+    auto* const base = static_cast<uint8_t*>(virtualAlloc(nullptr, kReserved, 0x2040'2000, 0x2, 0x2004));
+    REQUIRE(base != nullptr);
+    const auto title = std::bit_cast<uint64_t>(base);
+    CHECK(title % k64K == 0);
+    CHECK_FALSE(memory.Translate(title).has_value());
+
+    // Two commits, the second through VirtualAlloc and not on a page boundary, each get GPU addresses.
+    REQUIRE(virtualAlloc(base, 4 * k64K, MEM_COMMIT, 0x2, 0x2004) == base);
+    const uint64_t second = 16 * k64K;
+    REQUIRE(plainAlloc(base + second + 0x100, k2M, MEM_COMMIT, PAGE_READWRITE) == base + second + 0x100);
+    REQUIRE(memory.Translate(title).has_value());
+    REQUIRE(memory.Translate(title + second + k2M + 0x100 - 1).has_value());
+    CHECK_FALSE(memory.Translate(title + (4 * k64K)).has_value());
+    CHECK(memory.Stats().Allocations == 2);
+    std::memset(base, 0x3C, 4 * k64K);
+    std::memset(base + second, 0xC3, k2M);
+    CHECK(GpuReads(memory, *device.Get(), title, 4 * k64K, 0x3C));
+    CHECK(GpuReads(memory, *device.Get(), title + second + 0x1000, 0x1000, 0xC3));
+
+    // A commit across committed and uncommitted pages commits the rest and keeps what's there.
+    REQUIRE(virtualAlloc(base + (2 * k64K), 8 * k64K, MEM_COMMIT, 0x2, 0x2004) == base + (2 * k64K));
+    CHECK(base[(2 * k64K) + 5] == 0x3C);
+    CHECK(base[(9 * k64K) + 5] == 0);
+    CHECK(memory.Translate(title + (9 * k64K)).has_value());
+
+    // Part of a block decommitted is cleared when it's committed again; a whole block goes.
+    REQUIRE(virtualFree(base + 0x1000, 0x1000, MEM_DECOMMIT) != FALSE);
+    REQUIRE(virtualAlloc(base + 0x1000, 0x1000, MEM_COMMIT, 0x2, 0x2004) == base + 0x1000);
+    CHECK(base[0x1000] == 0);
+    CHECK(base[0] == 0x3C);
+    REQUIRE(virtualFree(base + second, k2M + k64K, MEM_DECOMMIT) != FALSE);
+    CHECK_FALSE(memory.Translate(title + second).has_value());
+    MEMORY_BASIC_INFORMATION info{};
+    REQUIRE(VirtualQuery(base + second, &info, sizeof(info)) != 0);
+    CHECK(info.State == MEM_RESERVE);
+    REQUIRE(virtualAlloc(base + second, k64K, MEM_COMMIT, 0x2, 0x2004) == base + second);
+    CHECK(base[second] == 0);
+    CHECK(GpuReads(memory, *device.Get(), title + second, k64K, 0));
+
+    // Only the whole reservation is released, and its memory goes with it.
+    CHECK(virtualFree(base + k64K, 0, MEM_RELEASE) == FALSE);
+    REQUIRE(virtualFree(base, 0, MEM_RELEASE) != FALSE);
+    CHECK_FALSE(memory.Translate(title).has_value());
+    CHECK(memory.Stats().Allocations == 0);
+    REQUIRE(VirtualQuery(base, &info, sizeof(info)) != 0);
+    CHECK(info.State == MEM_FREE);
+    CHECK(info.RegionSize >= kReserved);
+
+    // With large pages, commits are in whole 2 MiB pages.
+    auto* const large = static_cast<uint8_t*>(virtualAlloc(nullptr, 2 * k2M, 0x2000'2000, 0x2, 0x2004));
+    REQUIRE(large != nullptr);
+    CHECK(std::bit_cast<uint64_t>(large) % k2M == 0);
+    REQUIRE(virtualAlloc(large + k2M + 0x1000, 0x1000, MEM_COMMIT, 0x2, 0x2004) != nullptr);
+    CHECK(memory.Translate(std::bit_cast<uint64_t>(large) + k2M).has_value());
+    CHECK(memory.Translate(std::bit_cast<uint64_t>(large) + (2 * k2M) - 1).has_value());
+    CHECK_FALSE(memory.Translate(std::bit_cast<uint64_t>(large)).has_value());
+    CHECK(virtualAlloc(large + (2 * k2M), 0x1000, MEM_COMMIT, 0x2, 0x2004) == nullptr);
+    REQUIRE(virtualFree(large, 0, MEM_RELEASE) != FALSE);
+
+    // A commit with no address reserves too, as a retail title's does.
+    void* const committed = virtualAlloc(nullptr, k64K, 0x2040'1000, 0x283, 0x4'2404);
+    REQUIRE(committed != nullptr);
+    CHECK(memory.Translate(std::bit_cast<uint64_t>(committed)).has_value());
+    CHECK(virtualFree(committed, 0, MEM_RELEASE) != FALSE);
+    UseGraphicsMemory(nullptr);
+}
+
+TEST_CASE("Physical pages mapped into a title's own graphics placeholder are one GPU range", "[graphics][memory]")
+{
+    using OpenEra::Kernel::PhysicalMemory;
+    const auto device = WarpDevice();
+    if (!device || !PhysicalMemory::Supported())
+    {
+        SKIP("no Direct3D 12 software adapter or placeholders");
+    }
+    UnifiedMemory memory;
+    REQUIRE(memory.AttachDevice(*device.Get()));
+    PhysicalMemory physical;
+    physical.SetGpuObserver(ObserverFor(memory));
+
+    // As a retail title does for its descriptor memory: a graphics placeholder of its own, split into pieces, with
+    // pages mapped into each piece in an order of their own.
+    using VirtualAlloc2Function = PVOID WINAPI(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    auto* const virtualAlloc2 = std::bit_cast<VirtualAlloc2Function*>(
+        std::bit_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2")));
+    REQUIRE(virtualAlloc2 != nullptr);
+    constexpr uint64_t kPieces = 3;
+    constexpr uint64_t kPiecePages = 4;
+    constexpr uint64_t kPiece = kPiecePages * k64K;
+    auto* const base =
+        static_cast<uint8_t*>(virtualAlloc2(GetCurrentProcess(), nullptr, (kPieces + 1) * kPiece,
+                                            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+    REQUIRE(base != nullptr);
+    physical.AddGraphicsPlaceholder(base, (kPieces + 1) * kPiece);
+    for (uint64_t piece = 0; piece < kPieces; ++piece)
+    {
+        REQUIRE(VirtualFree(base + (piece * kPiece), kPiece, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE);
+    }
+    std::array<uint64_t, kPieces * kPiecePages> pages{};
+    REQUIRE(physical.Allocate(pages, false) == pages.size());
+
+    // A page written where it was mapped before keeps what it holds.
+    auto* const elsewhere = static_cast<uint8_t*>(physical.Reserve(k64K, k64K, false, 0));
+    REQUIRE(elsewhere != nullptr);
+    REQUIRE(physical.Map(elsewhere, 1, std::span(pages).last(1)));
+    std::memset(elsewhere, 0x4B, k64K);
+    REQUIRE(physical.Map(elsewhere, 1, {}));
+
+    // The last piece gets the first pages, the first the last.
+    for (uint64_t piece = 0; piece < kPieces; ++piece)
+    {
+        const auto run = std::span(pages).subspan((kPieces - 1 - piece) * kPiecePages, kPiecePages);
+        REQUIRE(physical.Map(base + (piece * kPiece), kPiecePages, run));
+    }
+    CHECK(base[kPiece - 1] == 0x4B);
+    const auto title = std::bit_cast<uint64_t>(base);
+    REQUIRE(memory.Translate(title).has_value());
+    CHECK(*memory.Translate(title + (2 * kPiece)) == *memory.Translate(title) + (2 * kPiece));
+
+    // A buffer across the pieces reads on the GPU what the CPU wrote.
+    ComPtr<ID3D12Resource> placed;
+    uint64_t offset = 0;
+    REQUIRE(SUCCEEDED(memory.CreatePlacedResource(title, Buffer(kPieces * kPiece), D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  placed, offset)));
+    std::memset(base + kPiece - 0x80, 0x6D, 0x100);
+    std::memset(base + (2 * kPiece) - 0x80, 0x6D, 0x100);
+    Copier copier(*device.Get());
+    const auto readback = Committed(*device.Get(), D3D12_HEAP_TYPE_READBACK, 0x100, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (const uint64_t at : {kPiece - 0x80, (2 * kPiece) - 0x80})
+    {
+        copier.Copy(*readback.Get(), 0, *placed.Get(), offset + at, 0x100);
+        void* seen = nullptr;
+        REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &seen)));
+        CHECK(std::ranges::all_of(std::span(static_cast<const uint8_t*>(seen), 0x100),
+                                  [](uint8_t value) { return value == 0x6D; }));
+        readback->Unmap(0, nullptr);
+    }
+    REQUIRE(memory.BufferAt(title + 0x40, (kPieces * kPiece) - 0x80).has_value());
+
+    // Pages mapped again elsewhere are the same memory.
+    REQUIRE(physical.Map(elsewhere, 1, std::span(pages).first(1)));
+    CHECK(elsewhere[0x40] == base[(2 * kPiece) + 0x40]);
+    base[(2 * kPiece) + 0x40] = 0x19;
+    CHECK(elsewhere[0x40] == 0x19);
+
+    // Once the title frees the whole placeholder, the pages keep what they hold.
+    placed.Reset();
+    for (uint64_t piece = 0; piece < kPieces; ++piece)
+    {
+        REQUIRE(physical.Release(base + (piece * kPiece)));
+    }
+    CHECK(VirtualFree(base + (kPieces * kPiece), 0, MEM_RELEASE) != FALSE);
+    REQUIRE(physical.Release(elsewhere));
+    auto* const again = static_cast<uint8_t*>(physical.Reserve(k64K, k64K, false, 0));
+    REQUIRE(again != nullptr);
+    REQUIRE(physical.Map(again, 1, std::span(pages).last(1)));
+    CHECK(again[k64K - 0x81] == 0x4B);
+    CHECK(again[k64K - 0x80] == 0x6D);
+    REQUIRE(physical.Release(again));
+    CHECK(memory.Stats().PhysicalBytes == 0);
+    CHECK(physical.Free(pages));
 }

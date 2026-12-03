@@ -13,7 +13,7 @@
 
 namespace OpenEra::Graphics
 {
-// When a title's native console shaders are translated to DXIL (#55), and so when pipelines made of them run.
+// When a title's native console shaders are translated to DXIL, and so when pipelines made of them run.
 enum class ShaderMode : uint8_t
 {
     Off,     // Never: pipelines with native shaders stay stand-ins, and their work is skipped.
@@ -27,9 +27,13 @@ using ShaderHash = std::array<uint8_t, 32>;
 [[nodiscard]] std::optional<ShaderHash> HashShader(std::span<const std::byte> container) noexcept;
 [[nodiscard]] std::string ToHex(const ShaderHash& hash);
 
+// Where translations are kept. It's renamed whenever the translator's output changes, so older translations
+// are made again rather than used.
+inline constexpr std::string_view kTranslationFolder = "Dxil2";
+
 // Translated shaders on disk, one file each, and the native containers runs met that had none, for baking.
 // Nothing is held in memory past a lookup.
-//   <directory>\Dxil\<hash>.dxil    translated DXIL containers
+//   <directory>\Dxil2\<hash>.dxil   translated DXIL containers
 //   <directory>\Native\<hash>.dxbc  native containers met while running, or found by a scan
 class ShaderCache
 {
@@ -67,7 +71,15 @@ struct BakeResult // NOLINT(bugprone-exception-escape): std::map's implicit memb
     size_t Untranslated = 0;
     size_t Unreadable = 0;
     std::map<std::string, size_t> Reasons; // Why shaders weren't translated, and how many.
+    size_t NativeDecoded = 0;              // Untranslated shaders whose native code decodes.
+    size_t NativeInstructions = 0;
+    std::map<std::string, size_t> NativeOpcodes; // "VOP2 v_add_f32": instructions across those shaders.
+    std::map<std::string, size_t> Unsupported;   // Instructions translated as nothing: in how many shaders.
 };
+
+// Called with each instruction a shader translated now has no translation for (the stub summary, in a run).
+using UnsupportedInstructionHandler = void (*)(std::string_view mnemonic) noexcept;
+void SetUnsupportedInstructionHandler(UnsupportedInstructionHandler handler) noexcept;
 
 // Finds native shader containers stored uncompressed in a title's files and remembers them. Returns how many
 // it found. Containers in compressed archives are only met by running the title.

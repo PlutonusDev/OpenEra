@@ -1,0 +1,100 @@
+#include "NativeProgram.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "Core/Inflate.h"
+#include "Graphics/DxilContainer.h"
+
+namespace OpenEra::Graphics
+{
+namespace
+{
+template <typename T>
+std::optional<T> ReadAt(std::span<const std::byte> bytes, size_t offset) noexcept
+{
+    if (offset > bytes.size() || bytes.size() - offset < sizeof(T))
+    {
+        return std::nullopt;
+    }
+    T value{};
+    std::memcpy(&value, bytes.subspan(offset).data(), sizeof(T));
+    return value;
+}
+
+constexpr uint32_t kIndexMagic = FourCc('X', 'D', 'A', 'T');
+constexpr uint32_t kCompressedMagic = FourCc('X', 'B', 'C', 'H');
+constexpr uint32_t kBlockMagic = FourCc('F', 'S', 'S', 'M');
+// Where an FSSM block gives its code's offset and size (64-bit each), which count from kCodeBase.
+constexpr size_t kCodeRangeOffset = 0xC0;
+constexpr size_t kCodeBase = 0x10;
+constexpr uint32_t kLargestBlock = 64U << 20;
+// Where an FSSM block gives a compute shader's thread group size.
+constexpr size_t kThreadGroupOffset = 0x13C;
+
+std::optional<std::span<const std::byte>> CompressedProgram(std::span<const std::byte> dxilPart) noexcept
+{
+    const auto index = ReadAt<NativeIndexHeader>(dxilPart, sizeof(ProgramHeader));
+    if (!index || index->Magic != kIndexMagic)
+    {
+        return std::nullopt;
+    }
+    constexpr size_t kTable = sizeof(ProgramHeader) + sizeof(NativeIndexHeader);
+    for (size_t entry = 0; entry < index->TableBytes / sizeof(NativeIndexEntry); ++entry)
+    {
+        const auto found = ReadAt<NativeIndexEntry>(dxilPart, kTable + (entry * sizeof(NativeIndexEntry)));
+        if (!found)
+        {
+            return std::nullopt;
+        }
+        if (found->Kind == kCompressedProgramKind && found->Offset <= dxilPart.size() &&
+            found->Size <= dxilPart.size() - found->Offset)
+        {
+            return dxilPart.subspan(found->Offset, found->Size);
+        }
+    }
+    return std::nullopt;
+}
+} // namespace
+
+std::optional<NativeProgram> ReadNativeProgram(std::span<const std::byte> container)
+{
+    const auto parts = ReadContainer(container);
+    if (!parts)
+    {
+        return std::nullopt;
+    }
+    const auto dxil = std::ranges::find(*parts, kDxilPart, &ContainerPart::FourCc);
+    const auto program = dxil == parts->end() ? std::nullopt : ReadAt<ProgramHeader>(dxil->Data, 0);
+    const auto compressed = program ? CompressedProgram(dxil->Data) : std::nullopt;
+    const auto header = compressed ? ReadAt<CompressedProgramHeader>(*compressed, 0) : std::nullopt;
+    if (!header || header->Magic != kCompressedMagic || header->UncompressedBytes > kLargestBlock ||
+        header->UncompressedBytes < kCodeRangeOffset + (2 * sizeof(uint64_t)))
+    {
+        return std::nullopt;
+    }
+    std::vector<std::byte> block(header->UncompressedBytes);
+    const auto inflated = Core::InflateZlib(compressed->subspan(sizeof(CompressedProgramHeader)), block);
+    if (!inflated || *inflated != block.size() || ReadAt<uint32_t>(block, 0) != kBlockMagic)
+    {
+        return std::nullopt;
+    }
+    const auto offset = ReadAt<uint64_t>(block, kCodeRangeOffset);
+    const auto size = ReadAt<uint64_t>(block, kCodeRangeOffset + sizeof(uint64_t));
+    const size_t available = block.size() - kCodeBase;
+    if (!offset || !size || *offset > available || *size > available - *offset || *size % sizeof(uint32_t) != 0)
+    {
+        return std::nullopt;
+    }
+    NativeProgram native{.ProgramVersion = program->ProgramVersion,
+                         .Code = std::vector<uint32_t>(static_cast<size_t>(*size) / sizeof(uint32_t))};
+    const auto code =
+        std::span<const std::byte>(block).subspan(kCodeBase + static_cast<size_t>(*offset), static_cast<size_t>(*size));
+    std::memcpy(native.Code.data(), code.data(), code.size());
+    if (const auto group = ReadAt<std::array<uint32_t, 3>>(block, kThreadGroupOffset))
+    {
+        native.ThreadGroup = *group;
+    }
+    return native;
+}
+} // namespace OpenEra::Graphics

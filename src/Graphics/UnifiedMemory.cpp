@@ -24,6 +24,7 @@ namespace
 using Microsoft::WRL::ComPtr;
 
 constexpr uint64_t kPage = GpuAddressMap::kPageSize;
+constexpr uint64_t kSmallPage = 0x1000;
 constexpr uint64_t kLargePage = uint64_t{2} << 20;
 // Backing buffers are split down to this size when the GPU refuses larger ones.
 constexpr uint64_t kMinimumBuffer = uint64_t{256} << 20;
@@ -99,7 +100,7 @@ VirtualAlloc2Function* VirtualAlloc2Proc() noexcept
 
 void UnifiedMemory::PagesFreer::operator()(void* pages) const noexcept
 {
-    VirtualFree(pages, 0, MEM_RELEASE);
+    VirtualFree(pages, Placeholder, Placeholder != 0 ? MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER : MEM_RELEASE);
 }
 
 struct UnifiedMemory::Arena
@@ -112,6 +113,8 @@ struct UnifiedMemory::Arena
     uint64_t Size = 0;
     bool Dedicated = false; // Holds one block, and goes with it.
     bool Spanning = false;  // A part of a block larger than one heap: never kept as a spare.
+    bool External = false;  // A physical memory section's own view: its blocks are mappings of its pages.
+    bool Refused = false;   // A section the GPU couldn't open.
     ComPtr<ID3D12Heap> Heap;
     // Buffers over the whole heap, each Piece bytes but the last.
     std::vector<ComPtr<ID3D12Resource>> Backing;
@@ -121,6 +124,9 @@ struct UnifiedMemory::Arena
     // Offsets from here up have never been handed out, so they're still zero.
     uint64_t HighWater = 0;
     uint64_t Blocks = 0;
+
+    // Opened by address (the process's own pages or a section's view) rather than mapped from a heap.
+    [[nodiscard]] bool ByAddress() const noexcept { return Pages != nullptr || External; }
 };
 
 // Running out of memory for it ends the process, as it would for any static.
@@ -150,7 +156,7 @@ UnifiedMemory::UnifiedMemory(uint64_t spanPart)
         }
         while (!m_arenas.empty())
         {
-            DestroyArena(m_arenas.back().get());
+            DestroyArena(*m_arenas.back());
         }
     }
     catch (...) // NOLINT(bugprone-empty-catch): what's left goes with the process.
@@ -231,14 +237,14 @@ ID3D12Device* UnifiedMemory::DeviceLocked()
     // Pages allocated before the device are opened for it now.
     for (const auto& arena : m_arenas)
     {
-        if (arena->Pages && !arena->Heap && !OpenPages(*arena))
+        if (arena->Pages != nullptr && !arena->Heap && !OpenPages(*arena, device))
         {
             ReportPartial("XMemVirtualAlloc GPU-visible", "memory the GPU couldn't open; plain memory");
         }
     }
     for (const auto& [title, block] : m_blocks)
     {
-        if (block.Home != nullptr && block.Home->Pages && block.Home->Heap)
+        if (block.Home != nullptr && block.Home->ByAddress() && block.Home->Heap)
         {
             std::ignore = MapBlock(block);
         }
@@ -256,28 +262,30 @@ void* UnifiedMemory::Allocate(void* address, uint64_t size, uint64_t alignment, 
     }
     try
     {
-        const std::scoped_lock lock(m_mutex);
+        std::unique_lock lock(m_mutex);
         // Whole pages, as console graphics memory is.
         const uint64_t bytes = RoundUp(size, kPage);
         const uint64_t aligned = std::max(alignment, kPage);
         std::ignore = DeviceLocked();
         m_pageHeaps = m_pageHeaps && VirtualAlloc2Proc() != nullptr;
         void* memory = nullptr;
+        // Memory handed out before is cleared once the lock is let go: the block is the caller's already.
+        uint64_t reused = 0;
         // A mapping goes wherever D3D12 puts it, so only blocks that may go anywhere can be in one.
         const bool anywhere = address == nullptr && limit == 0;
         if (writeCombined && m_videoPool && anywhere)
         {
-            memory = AllocateMapped(bytes, aligned, MemoryPool::Video);
+            memory = AllocateMapped(bytes, aligned, MemoryPool::Video, lock, reused);
         }
         // CPU-cached heaps give the GPU about twice the read bandwidth of the process's own pages, so
         // those are only for blocks that need an address of their own, or come before the device.
         if (memory == nullptr && m_cachedHeaps && anywhere && m_device)
         {
-            memory = AllocateMapped(bytes, aligned, MemoryPool::System);
+            memory = AllocateMapped(bytes, aligned, MemoryPool::System, lock, reused);
         }
         if (memory == nullptr && m_pageHeaps)
         {
-            memory = AllocatePages(address, bytes, aligned, limit);
+            memory = AllocatePages(address, bytes, aligned, limit, lock, reused);
         }
         if (memory == nullptr && !m_pageHeaps && !m_cachedHeaps && VirtualAlloc2Proc() != nullptr)
         {
@@ -289,6 +297,12 @@ void* UnifiedMemory::Allocate(void* address, uint64_t size, uint64_t alignment, 
             Core::LogTrace("Unified memory: {} KiB at {}, {} memory{}", bytes >> 10, memory,
                            block->Home->Pool == MemoryPool::Video ? "video" : "system",
                            block->Home->Dedicated ? "" : " (shared arena)");
+            NoteGrowthLocked();
+        }
+        lock.unlock();
+        if (memory != nullptr && reused != 0)
+        {
+            std::memset(memory, 0, reused);
         }
         return memory;
     }
@@ -300,8 +314,10 @@ void* UnifiedMemory::Allocate(void* address, uint64_t size, uint64_t alignment, 
 }
 
 // An arena of the process's own pages, opened as a heap once there's a device. Null if this GPU can't
-// open them; the pages go with it.
-UnifiedMemory::Arena* UnifiedMemory::NewPageArena(UniquePages pages, uint64_t size, bool dedicated)
+// open them; the pages go with it. With `lock`, the GPU opens them with it let go: it locks the pages,
+// which takes a while for a large arena, and the arena isn't anyone else's until it's added.
+UnifiedMemory::Arena* UnifiedMemory::NewPageArena(UniquePages pages, uint64_t size, bool dedicated,
+                                                  std::unique_lock<std::mutex>* lock)
 {
     auto arena = std::make_unique<Arena>();
     arena->Mapped = std::bit_cast<uint64_t>(pages.get());
@@ -309,43 +325,65 @@ UnifiedMemory::Arena* UnifiedMemory::NewPageArena(UniquePages pages, uint64_t si
     arena->Size = size;
     arena->Dedicated = dedicated;
     arena->Free = Core::RangeAllocator(arena->Mapped, size);
-    if (m_device && !OpenPages(*arena))
+    if (const ComPtr<ID3D12Device> device = m_device)
     {
-        if (m_arenas.empty())
+        if (lock != nullptr)
+        {
+            lock->unlock();
+        }
+        const bool opened = OpenPages(*arena, *device.Get());
+        if (lock != nullptr)
+        {
+            lock->lock();
+        }
+        if (!opened && m_arenas.empty())
         {
             m_pageHeaps = false; // This GPU can't open them: system memory arenas are mapped heaps.
             return nullptr;
         }
-        ReportPartial("XMemVirtualAlloc GPU-visible", "memory the GPU couldn't open; plain memory");
+        if (!opened)
+        {
+            ReportPartial("XMemVirtualAlloc GPU-visible", "memory the GPU couldn't open; plain memory");
+        }
     }
     return m_arenas.emplace_back(std::move(arena)).get();
 }
 
 // Pages opened with OpenExistingHeapFromFileMapping (a pagefile section) keep their commit charge
-// after the process exits, so arenas are the process's own pages, opened by address.
-bool UnifiedMemory::OpenPages(Arena& arena)
+// after the process exits, so arenas are the process's own pages, opened by address. A section's own
+// view, opened the same way, doesn't. Touches only `arena` and m_maxBuffer, so it can run unlocked.
+bool UnifiedMemory::OpenPages(Arena& arena, ID3D12Device& desktop)
 {
     ComPtr<ID3D12Device3> device;
-    HRESULT opened = m_device.As(&device);
+    HRESULT opened = desktop.QueryInterface(IID_PPV_ARGS(&device));
     if (SUCCEEDED(opened))
     {
-        opened = device->OpenExistingHeapFromAddress(arena.Pages.get(), IID_PPV_ARGS(&arena.Heap));
+        opened = device->OpenExistingHeapFromAddress(std::bit_cast<void*>(arena.Mapped), IID_PPV_ARGS(&arena.Heap));
     }
     if (FAILED(opened))
     {
-        // The GPU locks the pages, which can fail while physical memory is short.
-        Core::LogWarn("Unified memory: the GPU couldn't open {} MiB at {:#x}: {:#010x}", arena.Size >> 20, arena.Mapped,
-                      static_cast<uint32_t>(opened));
+        // The GPU locks the pages, which fails past its budget for system memory (about half of it).
+        DXGI_QUERY_VIDEO_MEMORY_INFO system{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO video{};
+        if (m_adapter)
+        {
+            std::ignore = m_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system);
+            std::ignore = m_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &video);
+        }
+        Core::LogWarn("Unified memory: the GPU couldn't open {} MiB at {:#x}: {:#010x} ({} of {} MiB of system memory "
+                      "and {} of {} MiB of video memory used)",
+                      arena.Size >> 20, arena.Mapped, static_cast<uint32_t>(opened), system.CurrentUsage >> 20,
+                      system.Budget >> 20, video.CurrentUsage >> 20, video.Budget >> 20);
         arena.Heap.Reset();
         return false;
     }
-    return Back(arena, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    return Back(arena, desktop, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
 }
 
 // Buffers over the arena's heap, as large as the GPU allows and halved while it refuses them.
-bool UnifiedMemory::Back(Arena& arena, D3D12_RESOURCE_FLAGS flags)
+bool UnifiedMemory::Back(Arena& arena, ID3D12Device& device, D3D12_RESOURCE_FLAGS flags)
 {
-    for (uint64_t piece = std::min(m_maxBuffer, arena.Size);; piece = RoundUp(piece / 2, kPage))
+    for (uint64_t piece = std::min(m_maxBuffer.load(), arena.Size);; piece = RoundUp(piece / 2, kPage))
     {
         arena.Backing.clear();
         arena.Piece = piece;
@@ -355,15 +393,15 @@ bool UnifiedMemory::Back(Arena& arena, D3D12_RESOURCE_FLAGS flags)
             const auto desc =
                 BufferDesc(std::min(piece, arena.Size - offset), flags | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             ComPtr<ID3D12Resource> buffer;
-            created = SUCCEEDED(m_device->CreatePlacedResource(
+            created = SUCCEEDED(device.CreatePlacedResource(
                 arena.Heap.Get(), offset, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)));
             arena.Backing.push_back(std::move(buffer));
         }
         if (created)
         {
-            if (piece < arena.Size)
+            for (uint64_t largest = m_maxBuffer.load();
+                 piece < arena.Size && piece < largest && !m_maxBuffer.compare_exchange_weak(largest, piece);)
             {
-                m_maxBuffer = std::min(m_maxBuffer, piece);
             }
             return true;
         }
@@ -405,7 +443,7 @@ void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t ali
         }
         UniquePages pages(
             AllocateAt(at, part, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, 0, 0));
-        Arena* const arena = pages ? NewPageArena(std::move(pages), part, true) : nullptr;
+        Arena* const arena = pages ? NewPageArena(std::move(pages), part, true, nullptr) : nullptr;
         if (arena == nullptr)
         {
             error = GetLastError() == ERROR_SUCCESS ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
@@ -422,7 +460,7 @@ void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t ali
     {
         for (const Block& part : parts)
         {
-            DestroyArena(part.Home);
+            DestroyArena(*part.Home);
         }
         // What's left of the placeholder, in up to two pieces.
         for (uint64_t at = base; at < base + size;)
@@ -454,14 +492,15 @@ void* UnifiedMemory::AllocateSpanning(void* address, uint64_t size, uint64_t ali
 
 // A block of the process's own pages: carved out of a shared arena when it's small and may go anywhere
 // below `limit`, or pages of its own, at `address` if it's given.
-void* UnifiedMemory::AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit)
+void* UnifiedMemory::AllocatePages(void* address, uint64_t size, uint64_t alignment, uint64_t limit,
+                                   std::unique_lock<std::mutex>& lock, uint64_t& reused)
 {
     // An empty arena kept for reuse may hold the address the title wants back.
     const auto wanted = std::bit_cast<uint64_t>(address);
     for (size_t index = m_arenas.size(); address != nullptr && index-- != 0;)
     {
-        Arena* const empty = m_arenas.at(index).get();
-        if (empty->Pages && empty->Blocks == 0 && empty->Mapped < wanted + size && wanted < empty->Mapped + empty->Size)
+        Arena& empty = *m_arenas.at(index);
+        if (empty.Pages && empty.Blocks == 0 && empty.Mapped < wanted + size && wanted < empty.Mapped + empty.Size)
         {
             DestroyArena(empty);
         }
@@ -495,20 +534,27 @@ void* UnifiedMemory::AllocatePages(void* address, uint64_t size, uint64_t alignm
         const bool dedicated = address != nullptr || size > kLargestShared;
         const uint64_t bytes = dedicated ? size : kArenaBytes;
         UniquePages pages(AllocateAt(address, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, alignment, limit));
-        arena = pages ? NewPageArena(std::move(pages), bytes, dedicated) : nullptr;
+        if (!pages && address != nullptr)
+        {
+            // A placeholder there (graphics memory reserved and committed in separate calls) is replaced.
+            pages = UniquePages(
+                AllocateAt(address, bytes, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, 0, 0),
+                PagesFreer{.Placeholder = bytes});
+        }
+        arena = pages ? NewPageArena(std::move(pages), bytes, dedicated, &lock) : nullptr;
         title = arena == nullptr ? std::nullopt : arena->Free.Allocate(size, alignment);
         if (!title)
         {
             if (arena != nullptr)
             {
-                DestroyArena(arena);
+                DestroyArena(*arena);
             }
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
     }
     const Block block{.Title = *title, .Size = size, .Home = arena, .Offset = *title - arena->Mapped, .Group = 0};
-    ZeroReused(*arena, block.Offset, size, std::bit_cast<void*>(block.Title));
+    reused = ZeroReused(*arena, block.Offset, size);
     if (arena->Heap && !MapBlock(block))
     {
         ReportPartial("XMemVirtualAlloc GPU-visible", "an address the GPU couldn't map; plain memory");
@@ -518,10 +564,15 @@ void* UnifiedMemory::AllocatePages(void* address, uint64_t size, uint64_t alignm
     return std::bit_cast<void*>(block.Title);
 }
 
-UnifiedMemory::Arena* UnifiedMemory::NewMappedArena(uint64_t size, MemoryPool pool, bool dedicated)
+// A heap the CPU maps. Touches only m_maxBuffer and the adapter, so it's made with the lock let go: creating and
+// mapping a heap takes the driver a while. Null if it can't be made; `refused` is set when this GPU has no
+// CPU-cached heaps at all.
+std::unique_ptr<UnifiedMemory::Arena> UnifiedMemory::MakeMappedArena(ID3D12Device& device, uint64_t size,
+                                                                     MemoryPool pool, bool dedicated,
+                                                                     bool& refused) const
 {
     // One buffer, so the CPU mapping is one contiguous range.
-    if (size > m_maxBuffer || size > kLargestHeap || (pool == MemoryPool::Video && !VideoFits(size)))
+    if (size > m_maxBuffer.load() || size > kLargestHeap || (pool == MemoryPool::Video && !VideoFits(size)))
     {
         return nullptr;
     }
@@ -541,81 +592,104 @@ UnifiedMemory::Arena* UnifiedMemory::NewMappedArena(uint64_t size, MemoryPool po
     ComPtr<ID3D12Resource> buffer;
     void* cpu = nullptr;
     const auto desc = BufferDesc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (const HRESULT created = m_device->CreateHeap(&heapDesc, IID_PPV_ARGS(&arena->Heap));
+    if (const HRESULT created = device.CreateHeap(&heapDesc, IID_PPV_ARGS(&arena->Heap));
         created == E_INVALIDARG && pool == MemoryPool::System)
     {
-        m_cachedHeaps = false; // No CPU-cached heaps on this GPU: system memory is page arenas only.
+        refused = true; // No CPU-cached heaps on this GPU: system memory is page arenas only.
         return nullptr;
     }
     if (!arena->Heap ||
-        FAILED(m_device->CreatePlacedResource(arena->Heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                              IID_PPV_ARGS(&buffer))) ||
+        FAILED(device.CreatePlacedResource(arena->Heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                           IID_PPV_ARGS(&buffer))) ||
         FAILED(buffer->Map(0, nullptr, &cpu)) || cpu == nullptr)
     {
         return nullptr;
     }
+    // Video memory is what the GPU reads fastest; when it runs short, the driver evicts other memory first.
+    ComPtr<ID3D12Device1> residency;
+    if (pool == MemoryPool::Video && SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(&residency))))
+    {
+        const std::array<ID3D12Pageable*, 1> pageables{arena->Heap.Get()};
+        constexpr D3D12_RESIDENCY_PRIORITY kPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
+        std::ignore = residency->SetResidencyPriority(1, pageables.data(), &kPriority);
+    }
     arena->Mapped = std::bit_cast<uint64_t>(cpu);
     arena->Free = Core::RangeAllocator(arena->Mapped, size);
+    // A new heap may hold what a heap of an earlier device left there, so every block is cleared on first use.
+    arena->HighWater = size;
     arena->Backing.push_back(std::move(buffer));
-    return m_arenas.emplace_back(std::move(arena)).get();
+    return arena;
 }
 
-// A block in a heap the CPU maps: its address is wherever the mapping is.
-void* UnifiedMemory::AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool)
+// A block in a heap the CPU maps: its address is wherever the mapping is. A new heap is made with `lock` let go.
+void* UnifiedMemory::AllocateMapped(uint64_t size, uint64_t alignment, MemoryPool pool,
+                                    std::unique_lock<std::mutex>& lock, uint64_t& reused)
 {
     Arena* arena = nullptr;
     std::optional<uint64_t> address;
-    auto carve = [&](Arena* candidate)
-    {
-        if (candidate != nullptr && candidate->Free.LargestFree() >= size)
-        {
-            address = candidate->Free.Allocate(size, alignment);
-            arena = address ? candidate : nullptr;
-        }
-        return arena != nullptr;
-    };
     for (const auto& candidate : m_arenas)
     {
-        if (!candidate->Pages && candidate->Pool == pool && !candidate->Dedicated && carve(candidate.get()))
+        if (!candidate->Pages && !candidate->External && candidate->Pool == pool && !candidate->Dedicated &&
+            candidate->Free.LargestFree() >= size)
         {
-            break;
-        }
-    }
-    if (arena == nullptr && size <= kLargestShared)
-    {
-        std::ignore = carve(NewMappedArena(kArenaBytes, pool, false));
-    }
-    // A heap of its own, with room to align the block in it. A large one has room for a 2 MiB-aligned
-    // block too, so once freed it can be reused for a block of the same size at either page size.
-    uint64_t room = alignment > kPage ? alignment : 0;
-    if (size > kLargestShared)
-    {
-        room = std::max(alignment, kLargePage);
-    }
-    for (const uint64_t slack : {room, std::max(alignment, kPage) + room})
-    {
-        if (arena != nullptr)
-        {
-            break;
-        }
-        Arena* const own = NewMappedArena(size + slack, pool, true);
-        if (own != nullptr && !carve(own))
-        {
-            DestroyArena(own);
+            address = candidate->Free.Allocate(size, alignment);
+            if (address)
+            {
+                arena = candidate.get();
+                break;
+            }
         }
     }
     if (arena == nullptr)
     {
+        const ComPtr<ID3D12Device> device = m_device;
+        std::unique_ptr<Arena> made;
+        bool refused = false;
+        const auto carve = [&](std::unique_ptr<Arena> candidate)
+        {
+            address = candidate ? candidate->Free.Allocate(size, alignment) : std::nullopt;
+            made = address ? std::move(candidate) : nullptr;
+        };
+        lock.unlock();
+        if (size <= kLargestShared)
+        {
+            carve(MakeMappedArena(*device.Get(), kArenaBytes, pool, false, refused));
+        }
+        // A heap of its own, with room to align the block in it. A large one has room for a 2 MiB-aligned
+        // block too, so once freed it can be reused for a block of the same size at either page size.
+        uint64_t room = alignment > kPage ? alignment : 0;
+        if (size > kLargestShared)
+        {
+            room = std::max(alignment, kLargePage);
+        }
+        for (const uint64_t slack : {room, std::max(alignment, kPage) + room})
+        {
+            if (made || refused)
+            {
+                break;
+            }
+            carve(MakeMappedArena(*device.Get(), size + slack, pool, true, refused));
+        }
+        lock.lock();
+        m_cachedHeaps = m_cachedHeaps && !refused;
+        if (!made)
+        {
+            return nullptr;
+        }
+        arena = m_arenas.emplace_back(std::move(made)).get();
+    }
+    if (arena == nullptr || !address)
+    {
         return nullptr;
     }
     const Block block{.Title = *address, .Size = size, .Home = arena, .Offset = *address - arena->Mapped, .Group = 0};
-    ZeroReused(*arena, block.Offset, size, std::bit_cast<void*>(block.Title));
+    reused = ZeroReused(*arena, block.Offset, size);
     if (!MapBlock(block))
     {
         std::ignore = arena->Free.Free(block.Title, size);
         if (arena->Blocks == 0 && arena->Dedicated)
         {
-            DestroyArena(arena);
+            DestroyArena(*arena);
         }
         return nullptr;
     }
@@ -624,14 +698,12 @@ void* UnifiedMemory::AllocateMapped(uint64_t size, uint64_t alignment, MemoryPoo
     return std::bit_cast<void*>(block.Title);
 }
 
-// Committed memory is zero-filled: what's been handed out before is cleared again.
-void UnifiedMemory::ZeroReused(Arena& arena, uint64_t offset, uint64_t size, void* cpu) noexcept
+// Committed memory is zero-filled: how much of a block was handed out before, so has to be cleared again.
+uint64_t UnifiedMemory::ZeroReused(Arena& arena, uint64_t offset, uint64_t size) noexcept
 {
-    if (offset < arena.HighWater)
-    {
-        std::memset(cpu, 0, std::min(size, arena.HighWater - offset));
-    }
+    const uint64_t reused = offset < arena.HighWater ? std::min(size, arena.HighWater - offset) : 0;
     arena.HighWater = std::max(arena.HighWater, offset + size);
+    return reused;
 }
 
 bool UnifiedMemory::VideoFits(uint64_t size) const
@@ -701,7 +773,7 @@ bool UnifiedMemory::Free(void* address, uint64_t size, uint32_t freeType, int& r
         const std::scoped_lock lock(m_mutex);
         const auto title = std::bit_cast<uint64_t>(address);
         const Block* const block = FindLocked(title);
-        if (block == nullptr || block->Home == nullptr)
+        if (block == nullptr || block->Home == nullptr || block->Home->External)
         {
             return false;
         }
@@ -729,14 +801,29 @@ bool UnifiedMemory::Free(void* address, uint64_t size, uint32_t freeType, int& r
             }
             for (const Block& part : released)
             {
+                std::ignore = TakeDiscardedLocked(part.Title, part.Title + part.Size);
                 Release(part);
             }
             result = TRUE;
         }
         else if ((freeType & MEM_DECOMMIT) != 0)
         {
-            // The GPU's buffers cover the whole block, so its pages stay committed.
-            ReportPartial("VirtualFree GPU-visible", "decommitting graphics memory keeps it committed");
+            // The GPU's buffers cover the whole block, so its pages stay committed. The process's own pages go
+            // back to the system, though, and all are cleared when committed again, as decommitted memory is.
+            const uint64_t end = block->Title + block->Size;
+            const uint64_t first = title & ~(kSmallPage - 1);
+            const uint64_t last = size == 0 ? end : std::min(end, RoundUp(title + size, kSmallPage));
+            if (size == 0 && title != block->Title)
+            {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return true;
+            }
+            if (block->Home->Pages)
+            {
+                std::ignore = DiscardVirtualMemory(std::bit_cast<void*>(first), last - first);
+            }
+            std::ignore = TakeDiscardedLocked(first, last);
+            m_discarded.emplace(first, last);
             result = TRUE;
         }
         else
@@ -751,6 +838,64 @@ bool UnifiedMemory::Free(void* address, uint64_t size, uint32_t freeType, int& r
     }
 }
 
+bool UnifiedMemory::Commit(void* address, uint64_t size) noexcept
+{
+    try
+    {
+        std::unique_lock lock(m_mutex);
+        const auto title = std::bit_cast<uint64_t>(address);
+        const Block* const block = FindLocked(title);
+        if (block == nullptr || block->Home == nullptr || block->Home->External)
+        {
+            return false;
+        }
+        const uint64_t end =
+            std::min(block->Title + block->Size, RoundUp(title + std::max<uint64_t>(size, 1), kSmallPage));
+        const auto cleared = TakeDiscardedLocked(title & ~(kSmallPage - 1), end);
+        lock.unlock();
+        for (const auto& [from, to] : cleared)
+        {
+            std::memset(std::bit_cast<void*>(from), 0, to - from);
+        }
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+// Takes [start, end) out of the decommitted ranges, returning the parts of it that were in them.
+std::vector<std::pair<uint64_t, uint64_t>> UnifiedMemory::TakeDiscardedLocked(uint64_t start, uint64_t end)
+{
+    std::vector<std::pair<uint64_t, uint64_t>> taken;
+    auto at = m_discarded.upper_bound(start);
+    if (at != m_discarded.begin())
+    {
+        at = std::prev(at);
+    }
+    while (at != m_discarded.end() && at->first < end)
+    {
+        const auto [from, to] = *at;
+        if (to <= start)
+        {
+            ++at;
+            continue;
+        }
+        at = m_discarded.erase(at);
+        if (from < start)
+        {
+            m_discarded.emplace(from, start);
+        }
+        if (to > end)
+        {
+            m_discarded.emplace(end, to);
+        }
+        taken.emplace_back(std::max(from, start), std::min(to, end));
+    }
+    return taken;
+}
+
 // Called with the lock held, the block already out of m_blocks.
 void UnifiedMemory::Release(Block block)
 {
@@ -760,13 +905,18 @@ void UnifiedMemory::Release(Block block)
         VirtualFree(std::bit_cast<void*>(block.Title), 0, MEM_RELEASE); // An exposed range's reservation.
         return;
     }
-    Arena* const arena = block.Home;
-    std::ignore = arena->Free.Free(block.Title, block.Size);
-    if (--arena->Blocks != 0)
+    Arena& arena = *block.Home;
+    if (arena.External)
+    {
+        --arena.Blocks;
+        return;
+    }
+    std::ignore = arena.Free.Free(block.Title, block.Size);
+    if (--arena.Blocks != 0)
     {
         return;
     }
-    if (arena->Spanning)
+    if (arena.Spanning || arena.Pages.get_deleter().Placeholder != 0)
     {
         DestroyArena(arena);
         return;
@@ -778,33 +928,33 @@ void UnifiedMemory::Release(Block block)
     Arena* spare = nullptr;
     for (const auto& other : m_arenas)
     {
-        if (other.get() != arena && other->Blocks == 0 && other->Pool == arena->Pool &&
-            (other->Pages != nullptr) == (arena->Pages != nullptr))
+        if (other.get() != &arena && !other->External && other->Blocks == 0 && other->Pool == arena.Pool &&
+            (other->Pages != nullptr) == (arena.Pages != nullptr))
         {
             spare = other.get();
         }
     }
-    if (spare != nullptr && spare->Size >= arena->Size)
+    if (spare != nullptr && spare->Size >= arena.Size)
     {
         DestroyArena(arena);
         return;
     }
     if (spare != nullptr)
     {
-        DestroyArena(spare);
+        DestroyArena(*spare);
     }
-    arena->Dedicated = false;
+    arena.Dedicated = false;
 }
 
 // D3D12 keeps a heap's memory until no resource placed in it is left; an arena's own pages are freed
 // after its heap.
-void UnifiedMemory::DestroyArena(Arena* arena)
+void UnifiedMemory::DestroyArena(Arena& arena)
 {
-    if (!arena->Pages && !arena->Backing.empty())
+    if (!arena.ByAddress() && !arena.Backing.empty())
     {
-        arena->Backing.front()->Unmap(0, nullptr);
+        arena.Backing.front()->Unmap(0, nullptr);
     }
-    std::erase_if(m_arenas, [arena](const std::unique_ptr<Arena>& owned) noexcept { return owned.get() == arena; });
+    std::erase_if(m_arenas, [&arena](const std::unique_ptr<Arena>& owned) noexcept { return owned.get() == &arena; });
 }
 
 HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE_DESC& desc,
@@ -816,6 +966,10 @@ HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE
         const std::scoped_lock lock(m_mutex);
         offset = 0;
         const Block* const block = FindLocked(title);
+        if (block != nullptr && block->Home != nullptr)
+        {
+            OpenSectionLocked(*block->Home);
+        }
         if (!m_device || block == nullptr || block->Home == nullptr || !block->Home->Heap)
         {
             return E_INVALIDARG;
@@ -830,14 +984,14 @@ HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE
                                                      IID_PPV_ARGS(&resource));
         }
         const uint64_t inBlock = title - block->Title;
-        if (desc.Width > block->Size - inBlock)
+        if (desc.Width > ContiguousLocked(*block) - inBlock)
         {
             return E_INVALIDARG;
         }
         const Arena& arena = *block->Home;
         const uint64_t inHeap = block->Offset + inBlock;
         auto placed = desc;
-        if (arena.Pages)
+        if (arena.ByAddress())
         {
             placed.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
         }
@@ -865,12 +1019,17 @@ HRESULT UnifiedMemory::CreatePlacedResource(uint64_t title, const D3D12_RESOURCE
     }
 }
 
-std::optional<UnifiedMemory::BufferRange> UnifiedMemory::BufferAt(uint64_t title, uint64_t size) const
+std::optional<UnifiedMemory::BufferRange> UnifiedMemory::BufferAt(uint64_t title, uint64_t size)
 {
     const std::scoped_lock lock(m_mutex);
     const Block* const block = FindLocked(title);
-    if (block == nullptr || block->Home == nullptr || block->Home->Backing.empty() || size > block->Size ||
-        title - block->Title > block->Size - size)
+    if (block != nullptr && block->Home != nullptr)
+    {
+        OpenSectionLocked(*block->Home);
+    }
+    const uint64_t extent = block == nullptr ? 0 : ContiguousLocked(*block);
+    if (block == nullptr || block->Home == nullptr || block->Home->Backing.empty() || size > extent ||
+        title - block->Title > extent - size)
     {
         return std::nullopt;
     }
@@ -950,13 +1109,200 @@ void UnifiedMemory::Unexpose(uint64_t title) noexcept
     }
 }
 
+// Logs what unified memory holds each time it passes another GiB, to see where a title's memory goes.
+void UnifiedMemory::NoteGrowthLocked()
+{
+    uint64_t arenas = 0;
+    uint64_t video = 0;
+    uint64_t physical = 0;
+    for (const auto& arena : m_arenas)
+    {
+        (arena->External ? physical : arenas) += arena->Size;
+        video += arena->Pool == MemoryPool::Video && !arena->External ? arena->Size : 0;
+    }
+    if (const uint64_t gib = arenas >> 30; gib > m_loggedGiB)
+    {
+        m_loggedGiB = gib;
+        DXGI_QUERY_VIDEO_MEMORY_INFO system{};
+        if (m_adapter)
+        {
+            std::ignore = m_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system);
+        }
+        Core::LogInfo("Unified memory: {} MiB in {} arenas, {} MiB of it video memory; {} MiB of physical pages; the "
+                      "GPU uses {} of {} MiB of system memory",
+                      arenas >> 20, m_arenas.size(), video >> 20, physical >> 20, system.CurrentUsage >> 20,
+                      system.Budget >> 20);
+    }
+}
+
+UnifiedMemory::Arena* UnifiedMemory::ArenaAt(uint64_t view) const noexcept
+{
+    for (const auto& arena : m_arenas)
+    {
+        if (arena->External && view - arena->Mapped < arena->Size)
+        {
+            return arena.get();
+        }
+    }
+    return nullptr;
+}
+
+void UnifiedMemory::AddSection(void* view, uint64_t bytes) noexcept
+{
+    try
+    {
+        const std::scoped_lock lock(m_mutex);
+        auto arena = std::make_unique<Arena>();
+        arena->Mapped = std::bit_cast<uint64_t>(view);
+        arena->Size = bytes;
+        arena->Dedicated = true;
+        arena->External = true;
+        m_arenas.emplace_back(std::move(arena));
+        m_closedSections.fetch_add(1, std::memory_order_release);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the section stays CPU-only.
+    {
+    }
+}
+
+void UnifiedMemory::RemoveSection(void* view) noexcept
+{
+    try
+    {
+        const std::scoped_lock lock(m_mutex);
+        Arena* const arena = ArenaAt(std::bit_cast<uint64_t>(view));
+        if (arena == nullptr)
+        {
+            return;
+        }
+        if (!arena->Heap && !arena->Refused)
+        {
+            m_closedSections.fetch_sub(1, std::memory_order_release);
+        }
+        for (auto block = m_blocks.begin(); block != m_blocks.end();)
+        {
+            if (block->second.Home == arena)
+            {
+                UnmapBlock(block->second);
+                block = m_blocks.erase(block);
+                continue;
+            }
+            ++block;
+        }
+        DestroyArena(*arena);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): an arena left behind is only address space.
+    {
+    }
+}
+
+void UnifiedMemory::MapPhysical(uint64_t title, uint64_t bytes, const void* backing) noexcept
+{
+    try
+    {
+        const std::scoped_lock lock(m_mutex);
+        if (const auto mapped = m_blocks.find(title);
+            mapped != m_blocks.end() && mapped->second.Home != nullptr && mapped->second.Home->External)
+        {
+            const Block block = mapped->second;
+            m_blocks.erase(mapped);
+            Release(block);
+        }
+        Arena* const arena = backing == nullptr ? nullptr : ArenaAt(std::bit_cast<uint64_t>(backing));
+        if (arena == nullptr || FindLocked(title) != nullptr)
+        {
+            return;
+        }
+        const Block block{.Title = title,
+                          .Size = bytes,
+                          .Home = arena,
+                          .Offset = std::bit_cast<uint64_t>(backing) - arena->Mapped,
+                          .Group = 0};
+        if (arena->Heap && !MapBlock(block))
+        {
+            ReportPartial("XMemMapPhysicalPages", "an address the GPU couldn't map; only the CPU sees it");
+        }
+        ++arena->Blocks;
+        m_blocks.emplace(title, block);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): the mapping stays CPU-only.
+    {
+    }
+}
+
+// A section is opened when the GPU first needs one of its addresses.
+std::optional<uint64_t> UnifiedMemory::OpenAt(uint64_t title) noexcept
+{
+    try
+    {
+        const std::scoped_lock lock(m_mutex);
+        if (const Block* const block = FindLocked(title); block != nullptr && block->Home != nullptr)
+        {
+            OpenSectionLocked(*block->Home);
+        }
+        return m_map.Translate(title);
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+// Opens a section for the GPU, once, and maps the addresses its pages are mapped at. True if it's open.
+bool UnifiedMemory::OpenSectionLocked(Arena& arena)
+{
+    if (!arena.External || arena.Heap || arena.Refused || !m_device)
+    {
+        return arena.Heap != nullptr;
+    }
+    m_closedSections.fetch_sub(1, std::memory_order_release);
+    if (!OpenPages(arena, *m_device.Get()))
+    {
+        arena.Refused = true;
+        ReportPartial("XMemAllocatePhysicalPages", "pages the GPU couldn't open; only the CPU sees them");
+        return false;
+    }
+    for (const auto& [title, block] : m_blocks)
+    {
+        if (block.Home == &arena && !MapBlock(block))
+        {
+            ReportPartial("XMemMapPhysicalPages", "an address the GPU couldn't map; only the CPU sees it");
+        }
+    }
+    return true;
+}
+
+// How far a block's memory runs on in its arena: physical pages mapped in order are one range for the GPU too.
+uint64_t UnifiedMemory::ContiguousLocked(const Block& block) const
+{
+    uint64_t bytes = block.Size;
+    if (block.Home == nullptr || !block.Home->External)
+    {
+        return bytes;
+    }
+    for (auto next = m_blocks.find(block.Title + block.Size); next != m_blocks.end();
+         next = m_blocks.find(next->second.Title + next->second.Size))
+    {
+        if (next->second.Home != block.Home || next->second.Offset != block.Offset + bytes)
+        {
+            break;
+        }
+        bytes += next->second.Size;
+    }
+    return bytes;
+}
+
 UnifiedMemory::Statistics UnifiedMemory::Stats() const
 {
     const std::scoped_lock lock(m_mutex);
     Statistics stats;
     for (const auto& [title, block] : m_blocks)
     {
-        if (block.Home != nullptr)
+        if (block.Home != nullptr && block.Home->External)
+        {
+            stats.PhysicalBytes += block.Size;
+        }
+        else if (block.Home != nullptr)
         {
             stats.Allocations += block.Group == 0 || block.Group == title ? 1 : 0;
             (block.Home->Pool == MemoryPool::Video ? stats.VideoBytes : stats.SystemBytes) += block.Size;
@@ -965,7 +1311,8 @@ UnifiedMemory::Statistics UnifiedMemory::Stats() const
     stats.Arenas = m_arenas.size();
     for (const auto& arena : m_arenas)
     {
-        stats.ArenaBytes += arena->Size;
+        stats.Arenas -= arena->External ? 1 : 0;
+        stats.ArenaBytes += arena->External ? 0 : arena->Size;
     }
     return stats;
 }

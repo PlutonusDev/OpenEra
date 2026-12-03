@@ -1,4 +1,5 @@
 // openera: command-line launcher for unpacked title folders.
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>
@@ -6,12 +7,16 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <Windows.h>
@@ -108,7 +113,7 @@ Options:
 Baking translates the console shaders runs of the title have met, and with --scan any
 stored uncompressed in its files, into %LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders.
 Runs then use them; shaders still untranslated are skipped. --jobs sets how many threads
-translate (default: one per processor).
+translate (default: one per processor, as far as free memory allows).
 )";
 
 struct CommandLine
@@ -120,7 +125,7 @@ struct CommandLine
     std::vector<std::wstring> TitleArguments; // After --, for the title's own command line.
     bool Start = true;
     bool Scan = false; // bake: also look through the title's files.
-    unsigned Jobs = 0; // bake: translating threads (0: one per processor).
+    unsigned Jobs = 0; // bake: translating threads (0: one per processor, as memory allows).
 };
 
 std::string Narrow(const std::wstring& text)
@@ -401,6 +406,18 @@ void ConfigureShaders(const Config& config, const std::optional<std::string>& id
                 directory.string());
 }
 
+// The opcodes untranslated native code uses, most used first: "<instructions> <encoding> <mnemonic>" a line.
+void WriteOpcodeReport(const std::filesystem::path& path, const std::map<std::string, size_t>& opcodes)
+{
+    std::vector<std::pair<std::string, size_t>> sorted(opcodes.begin(), opcodes.end());
+    std::ranges::stable_sort(sorted, std::greater{}, &std::pair<std::string, size_t>::second);
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& [opcode, count] : sorted)
+    {
+        out << std::format("{} {}\x0A", count, opcode);
+    }
+}
+
 // openera bake: translates the console shaders the cache has met (and with --scan, those in the title's files).
 int Bake(const CommandLine& line, const std::optional<std::string>& identity, Logger& logger)
 {
@@ -428,6 +445,20 @@ int Bake(const CommandLine& line, const std::optional<std::string>& identity, Lo
     {
         logger.Info("Bake: {} not translated: {}", count, reason);
     }
+    if (result.NativeDecoded != 0)
+    {
+        const auto report = cache.Directory() / "NativeOpcodes.txt";
+        WriteOpcodeReport(report, result.NativeOpcodes);
+        logger.Info("Bake: native code of {} untranslated shaders is {} instructions using {} opcodes, counted in {}",
+                    result.NativeDecoded, result.NativeInstructions, result.NativeOpcodes.size(), report.string());
+    }
+    if (!result.Unsupported.empty())
+    {
+        const auto report = cache.Directory() / "UnsupportedInstructions.txt";
+        WriteOpcodeReport(report, result.Unsupported);
+        logger.Info("Bake: {} instructions have no translation yet; the shaders using each are counted in {}",
+                    result.Unsupported.size(), report.string());
+    }
     if (result.Shaders == 0)
     {
         logger.Info("Bake: no console shaders yet. Run the title once (or bake with --scan) to collect them.");
@@ -440,6 +471,7 @@ RunOutcome Run(const CommandLine& line, const Config& config, const std::filesys
     OpenEra::App::LaunchOptions options;
     options.ReportDirectory = reportFolder;
     options.OpenEraVersion = kVersion;
+    options.Splash = config.GetBool(Setting::kSplash);
     options.Folder = *line.Folder;
     options.ExecutableId = config.GetString(Setting::kExecutable);
     options.Start = line.Start;

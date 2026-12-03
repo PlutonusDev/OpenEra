@@ -62,6 +62,11 @@ std::vector<Core::SettingDefinition> LauncherSettings()
          .Default = std::string(),
          .Description = "Id of the executable to start (empty: the Xbox Series X|S one).",
          .Choices = {}},
+        {.Key = std::string(Setting::kSplash),
+         .Type = SettingType::Bool,
+         .Default = true,
+         .Description = "Show an animated OpenEra splash over a console title's window until its first frame.",
+         .Choices = {}},
     };
 }
 

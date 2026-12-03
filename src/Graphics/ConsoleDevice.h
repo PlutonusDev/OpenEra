@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace OpenEra::Kernel
 {
@@ -24,4 +25,7 @@ constexpr size_t kRecordedSlots = 256;
 
 // Adds D3D12XboxCreateDevice to `module`. Hits go to `stubs` (may be null in tests).
 bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* stubs);
+
+// Frames of console titles OpenEra has presented to their windows so far, in this process.
+[[nodiscard]] uint64_t PresentedFrames() noexcept;
 } // namespace OpenEra::Graphics

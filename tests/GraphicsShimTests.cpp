@@ -5,8 +5,10 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -17,7 +19,9 @@
 
 #include "Core/Logger.h"
 #include "Graphics/AdapterSelection.h"
+#include "Graphics/DeviceDiagnostics.h"
 #include "Graphics/DxgiFactory.h"
+#include "Graphics/DxilContainer.h"
 #include "Graphics/GraphicsShims.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
@@ -574,6 +578,47 @@ TEST_CASE("Console footprints and pipeline streams forward to the desktop", "[gr
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
 
+namespace
+{
+// A root signature container as the console's compiler leaves it: `flags` in its RTS0 part's flags (offset 20).
+std::vector<std::byte> ConsoleRootSignature(uint32_t flags)
+{
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{
+        .Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
+        .Desc_1_1 = {.NumParameters = 0,
+                     .pParameters = nullptr,
+                     .NumStaticSamplers = 0,
+                     .pStaticSamplers = nullptr,
+                     .Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}};
+    ComPtr<ID3DBlob> blob;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &blob, nullptr)))
+    {
+        return {};
+    }
+    const std::span<const std::byte> container(static_cast<const std::byte*>(blob->GetBufferPointer()),
+                                               blob->GetBufferSize());
+    auto parts = OpenEra::Graphics::ReadContainer(container);
+    if (!parts)
+    {
+        return {};
+    }
+    std::vector<std::byte> signature;
+    for (auto& part : *parts)
+    {
+        if (part.FourCc == OpenEra::Graphics::FourCc('R', 'T', 'S', '0') && part.Data.size() >= 24)
+        {
+            signature.assign(part.Data.begin(), part.Data.end());
+            uint32_t value = 0;
+            std::memcpy(&value, std::span(signature).subspan(20).data(), sizeof(value));
+            value |= flags;
+            std::memcpy(std::span(signature).subspan(20).data(), &value, sizeof(value));
+            part.Data = signature;
+        }
+    }
+    return OpenEra::Graphics::WriteContainer(*parts);
+}
+} // namespace
+
 TEST_CASE("d3d12_xs configures virtual memory and serializes root signatures", "[graphics][console]")
 {
     OpenEra::Core::Logger log;
@@ -617,6 +662,30 @@ TEST_CASE("d3d12_xs configures virtual memory and serializes root signatures", "
     CHECK(consoleBlob);
     CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
                             "D3D12SerializeVersionedRootSignature flags 0x3000000") == 1);
+
+    // Deserializers go to the desktop exports, which read console-only flags back as they are.
+    using Deserialize = HRESULT WINAPI(LPCVOID, SIZE_T, REFIID, void**);
+    auto* const deserialize = Shim<Deserialize>(shims, "d3d12_xs.dll", "D3D12CreateRootSignatureDeserializer");
+    auto* const versioned = Shim<Deserialize>(shims, "d3d12_xs.dll", "D3D12CreateVersionedRootSignatureDeserializer");
+    REQUIRE(deserialize != nullptr);
+    REQUIRE(versioned != nullptr);
+    ComPtr<ID3D12RootSignatureDeserializer> reader;
+    REQUIRE(deserialize(blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&reader)) == S_OK);
+    CHECK(reader->GetRootSignatureDesc()->Flags == D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+
+    const std::vector<std::byte> consoleContainer = ConsoleRootSignature(0x0100'0000);
+    REQUIRE_FALSE(consoleContainer.empty());
+    ComPtr<ID3D12VersionedRootSignatureDeserializer> versionedReader;
+    REQUIRE(versioned(consoleContainer.data(), consoleContainer.size(), IID_PPV_ARGS(&versionedReader)) == S_OK);
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* read = nullptr;
+    REQUIRE(versionedReader->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &read) == S_OK);
+    CHECK((static_cast<uint32_t>(read->Desc_1_1.Flags) & 0xFF00'0000) == 0x0100'0000);
+
+    ComPtr<ID3D12RootSignatureDeserializer> refused;
+    const std::array<std::byte, 4> garbage{};
+    CHECK(FAILED(deserialize(garbage.data(), garbage.size(), IID_PPV_ARGS(&refused))));
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "D3D12CreateRootSignatureDeserializer") == 1);
 }
 
 TEST_CASE("Console device set-up: queues, custom heap properties and IDXGIDevice", "[graphics][console]")
@@ -760,6 +829,32 @@ TEST_CASE("Console descriptor heaps start in the title's memory", "[graphics][co
         void STDMETHODCALLTYPE(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
     FromShimProc<CreateView>(slot(device, 20))(device, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{start + increment});
     CHECK(std::ranges::all_of(Descriptors().Block, [](std::byte value) { return value == std::byte{0}; }));
+
+    // The increments the title asks for are recorded, and a handle between them means it assumed its own.
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::GetDescriptorHandleIncrementSize type 2") == 1);
+    using CopySimple = void STDMETHODCALLTYPE(void*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                              D3D12_DESCRIPTOR_HEAP_TYPE);
+    FromShimProc<CopySimple>(slot(device, 24))(device, 0, D3D12_CPU_DESCRIPTOR_HANDLE{start + increment},
+                                               D3D12_CPU_DESCRIPTOR_HANDLE{start}, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll", "device::CopyDescriptorsSimple") ==
+          0);
+    FromShimProc<CopySimple>(slot(device, 24))(device, 0, D3D12_CPU_DESCRIPTOR_HANDLE{start + 1},
+                                               D3D12_CPU_DESCRIPTOR_HANDLE{start}, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll", "device::CopyDescriptorsSimple") ==
+          1);
+
+    // device 16: a console root signature is created without its console-only flags.
+    const std::vector<std::byte> signature = ConsoleRootSignature(0x0300'0000);
+    REQUIRE_FALSE(signature.empty());
+    using CreateSignature = HRESULT STDMETHODCALLTYPE(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    void* rootSignature = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    CHECK(FromShimProc<CreateSignature>(slot(device, 16))(device, 0, signature.data(), signature.size(),
+                                                          __uuidof(ID3D12RootSignature), &rootSignature) == S_OK);
+    REQUIRE(rootSignature != nullptr);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::CreateRootSignature flags 0x3000000") == 1);
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(rootSignature, 2))(rootSignature) == 0);
 
     // Releasing the heap hands the memory back.
     CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(heap, 2))(heap) == 0);
@@ -1077,12 +1172,36 @@ TEST_CASE("Console samplers, page pools, fence addresses and resource descriptio
     CHECK(FromShimProc<Unregister>(slot(device, 75))(device, pool) == S_OK);
     CHECK(FromShimProc<Unregister>(slot(device, 75))(device, pool) == E_INVALIDARG);
 
-    // device 57 and 67: console pipeline descriptions are refused with `out` null.
-    void* pipeline = &pool;
+    // device 67 and 57: pipelines from native code are stand-ins; descriptions with no code are refused.
+    const std::array<std::byte, 0x200> code{};
+    const auto codeAddress = std::bit_cast<uint64_t>(code.data());
+    std::array<uint64_t, 9> compute{}; // Root signature, header, shader record, code, metadata.
+    compute.at(5) = codeAddress;
+    compute.at(6) = code.size();
+    std::array<uint64_t, 34> graphics{}; // Root signature, state, input layout, seven stages, one more word.
+    graphics.at(9) = codeAddress;
+    graphics.at(10) = code.size();
     using ConsolePipeline = HRESULT STDMETHODCALLTYPE(void*, const void*, REFIID, void**);
-    CHECK(FromShimProc<ConsolePipeline>(slot(device, 67))(device, sampler.data(), __uuidof(ID3D12PipelineState),
-                                                          &pipeline) == E_NOTIMPL);
-    CHECK(pipeline == nullptr);
+    for (const auto& [index, description] : {std::pair{size_t{67}, static_cast<const void*>(compute.data())},
+                                             std::pair{size_t{57}, static_cast<const void*>(graphics.data())}})
+    {
+        void* pipeline = nullptr; // NOLINT(misc-const-correctness): written by the call.
+        REQUIRE(FromShimProc<ConsolePipeline>(slot(device, index))(device, description, __uuidof(ID3D12PipelineState),
+                                                                   &pipeline) == S_OK);
+        REQUIRE(pipeline != nullptr);
+        CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(pipeline, 2))(pipeline) == 0);
+    }
+    CHECK(hits("device::CreateNativeComputePipeline native shaders") == 1);
+    CHECK(hits("device::CreateNativeGraphicsPipeline native shaders") == 1);
+    void* refused = &pool;
+    const std::array<uint64_t, 34> empty{};
+    CHECK(FromShimProc<ConsolePipeline>(slot(device, 67))(device, empty.data(), __uuidof(ID3D12PipelineState),
+                                                          &refused) == E_INVALIDARG);
+    CHECK(refused == nullptr);
+    refused = &pool;
+    CHECK(FromShimProc<ConsolePipeline>(slot(device, 57))(device, empty.data(), __uuidof(ID3D12PipelineState),
+                                                          &refused) == E_INVALIDARG);
+    CHECK(refused == nullptr);
 
     // fence 12: the fence's value in memory, kept up to date by CPU and GPU signals.
     void* fence = nullptr; // NOLINT(misc-const-correctness): written by the call.
@@ -1157,9 +1276,92 @@ TEST_CASE("Console samplers, page pools, fence addresses and resource descriptio
                                                                              UINT, UINT, const D3D12_RESOURCE_DESC*);
     FromShimProc<AllocationInfo>(slot(device, 25))(&info, device, 0, 1, &unordered);
     CHECK(info.SizeInBytes != UINT64_MAX);
-    CHECK(hits("device::slot067") == 1);
+    CHECK(hits("device::CreateNativeComputePipeline") == 1);
+    CHECK(hits("device::CreateNativeGraphicsPipeline") == 1);
 
     for (void* const object : {resource, queue, fence, heap, device})
+    {
+        CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(object, 2))(object) == 0);
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}
+
+TEST_CASE("A device that isn't removed has no removal to describe", "[graphics][d3d12]")
+{
+    ComPtr<ID3D12Device> device;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    CHECK(DescribeRemoval(*device.Get()).empty());
+}
+
+TEST_CASE("Console executions run lists and land their writes to title memory", "[graphics][console]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    ShimRegistry shims;
+    REQUIRE(RegisterGraphicsShims(shims, &stubs));
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    auto* const create = Shim<CreateConsoleDevice>(shims, "d3d12_xs.dll", "D3D12XboxCreateDevice");
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(create(nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    using Method = void (*)();
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    const auto slot = [](void* object, size_t index) { return (*static_cast<Method* const*>(object))[index]; };
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    void* queue = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    if (FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(
+            slot(device, 8))(device, &queueDesc, __uuidof(ID3D12CommandQueue), &queue) == E_NOTIMPL)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    void* allocator = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(slot(device, 9))(
+                device, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &allocator) == S_OK);
+    const std::array<uint64_t, 2> listDesc{};
+    using CreateList = HRESULT STDMETHODCALLTYPE(void*, const std::array<uint64_t, 2>*, void*, void*, REFIID, void**);
+    void* list = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<CreateList>(slot(device, 73))(device, &listDesc, allocator, nullptr,
+                                                       __uuidof(ID3D12GraphicsCommandList), &list) == S_OK);
+
+    // list 71: a 32-bit value into memory the GPU can't address lands when the list is executed.
+    uint32_t marker = 7; // NOLINT(misc-const-correctness): the list writes it through its address.
+    using Write32 = void STDMETHODCALLTYPE(void*, uint64_t, UINT, UINT, UINT);
+    FromShimProc<Write32>(slot(list, 71))(list, std::bit_cast<uint64_t>(&marker), 42, 0, 0);
+    // list 146: barrier groups; 101: driver hints answer 0.
+    FromShimProc<void STDMETHODCALLTYPE(void*, UINT, const void*)>(slot(list, 146))(list, 1, nullptr);
+    CHECK(FromShimProc<uint64_t STDMETHODCALLTYPE(void*, uint64_t, uint64_t)>(slot(list, 101))(list, 1, 2) == 0);
+    // list 20: a console-only topology is recorded and becomes a triangle list; a desktop one isn't recorded.
+    using SetTopology = void STDMETHODCALLTYPE(void*, D3D12_PRIMITIVE_TOPOLOGY);
+    constexpr auto kConsoleTopology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(17);
+    FromShimProc<SetTopology>(slot(list, 20))(list, kConsoleTopology);
+    FromShimProc<SetTopology>(slot(list, 20))(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    constexpr auto kImport = OpenEra::Kernel::StubKind::Win32Import;
+    CHECK(stubs.GetHitCount(kImport, "d3d12_xs.dll", "list::IASetPrimitiveTopology 17") == 1);
+    CHECK(stubs.GetHitCount(kImport, "d3d12_xs.dll", "list::IASetPrimitiveTopology 5") == 0);
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*)>(slot(list, 9))(list) == S_OK);
+    CHECK(marker == 7);
+
+    // queue 35: the console's execution, (count, lists, frame token, flags).
+    using ExecuteConsole = void STDMETHODCALLTYPE(void*, UINT, void* const*, uint64_t, UINT);
+    const std::array<void*, 1> lists{list};
+    FromShimProc<ExecuteConsole>(slot(queue, 35))(queue, 1, lists.data(), 0, 0);
+    CHECK(marker == 42);
+
+    // queue 34: the console's signal, with sync settings.
+    void* fence = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(FromShimProc<HRESULT STDMETHODCALLTYPE(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(slot(device, 36))(
+                device, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &fence) == S_OK);
+    using SignalConsole = HRESULT STDMETHODCALLTYPE(void*, void*, UINT64, const void*, const void*);
+    REQUIRE(FromShimProc<SignalConsole>(slot(queue, 34))(queue, fence, 3, nullptr, nullptr) == S_OK);
+    for (int wait = 0; wait < 2000 && FromShimProc<UINT64 STDMETHODCALLTYPE(void*)>(slot(fence, 8))(fence) != 3; ++wait)
+    {
+        Sleep(1);
+    }
+    CHECK(FromShimProc<UINT64 STDMETHODCALLTYPE(void*)>(slot(fence, 8))(fence) == 3);
+
+    for (void* const object : {fence, list, allocator, queue, device})
     {
         CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(object, 2))(object) == 0);
     }
