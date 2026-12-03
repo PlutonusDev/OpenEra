@@ -1,13 +1,20 @@
 #include "AudioShims.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include <Windows.h>
 
@@ -255,16 +262,302 @@ void DestroyHeap() noexcept
 }
 } // namespace OpenEra::Kernel::Apu
 
+namespace OpenEra::Kernel::AcpHal
+{
+namespace
+{
+constexpr std::string_view kModule = "AcpHal.dll";
+
+struct Object;
+using Method = uint64_t (*)(Object* self, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth) noexcept;
+constexpr size_t kMethods = 8;
+
+struct Object
+{
+    const Method* Methods = nullptr;
+};
+
+constexpr std::array<std::string_view, kMethods> kMethodNames{"AcpHal::slot000", "AcpHal::slot001", "AcpHal::slot002",
+                                                              "AcpHal::slot003", "AcpHal::slot004", "AcpHal::slot005",
+                                                              "AcpHal::slot006", "AcpHal::slot007"};
+
+// Slots titles are seen calling (start-up with two sizes, shut-down, commands, release) succeed; others fail.
+template <size_t Slot, bool Seen>
+uint64_t Call(Object* /*self*/, uint64_t /*first*/, uint64_t /*second*/, uint64_t /*third*/,
+              uint64_t /*fourth*/) noexcept
+{
+    ReportPartialShim(StubKind::Win32Import, kModule, kMethodNames.at(Slot),
+                      Seen ? "succeeds; nothing runs on an audio processor yet" : "not mapped");
+    return Seen ? 0 : std::bit_cast<uint32_t>(kHResultNotImplemented);
+}
+
+constexpr std::array<Method, kMethods> kObjectMethods{&Call<0, true>,  &Call<1, true>,  &Call<2, true>,
+                                                      &Call<3, false>, &Call<4, false>, &Call<5, true>,
+                                                      &Call<6, false>, &Call<7, false>};
+
+Object& Instance() noexcept
+{
+    static Object object{kObjectMethods.data()};
+    return object;
+}
+
+void FreeContexts(ShapeContexts& contexts) noexcept
+{
+    for (void*& kind : contexts.Contexts)
+    {
+        if (kind != nullptr)
+        {
+            std::ignore = Apu::Free(kind);
+            kind = nullptr;
+        }
+    }
+}
+} // namespace
+
+HResult AllocateShapeContexts(ShapeContexts* contexts) noexcept
+{
+    if (contexts == nullptr)
+    {
+        return std::bit_cast<HResult>(0x8000'4003U);
+    }
+    contexts->Contexts.fill(nullptr);
+    for (size_t kind = 0; kind < contexts->Counts.size(); ++kind)
+    {
+        const uint32_t count = contexts->Counts.at(kind);
+        if (count == 0)
+        {
+            continue;
+        }
+        if (count > kMaxShapeContexts)
+        {
+            FreeContexts(*contexts);
+            return kHResultInvalidArgument;
+        }
+        const uint32_t bytes = count * kShapeContextBytes;
+        void* memory = nullptr;
+        if (const HResult result = Apu::Alloc(&memory, nullptr, bytes, kShapeContextBytes, 0); result != kHResultOk)
+        {
+            FreeContexts(*contexts);
+            return result;
+        }
+        std::memset(memory, 0, bytes);
+        contexts->Contexts.at(kind) = memory;
+    }
+    return kHResultOk;
+}
+
+HResult ReleaseShapeContexts(ShapeContexts* contexts) noexcept
+{
+    if (contexts == nullptr)
+    {
+        return std::bit_cast<HResult>(0x8000'4003U);
+    }
+    FreeContexts(*contexts);
+    return kHResultOk;
+}
+
+HResult Create(void** object) noexcept
+{
+    if (object == nullptr)
+    {
+        return std::bit_cast<HResult>(0x8000'4003U);
+    }
+    *object = &Instance();
+    return kHResultOk;
+}
+} // namespace OpenEra::Kernel::AcpHal
+
+namespace OpenEra::Kernel::XApu
+{
+namespace
+{
+constexpr std::string_view kModule = "xapu.dll";
+
+struct Connection
+{
+    std::unique_ptr<std::byte, Apu::VirtualFreeDeleter> Shared;
+};
+
+struct Connections
+{
+    std::mutex Mutex;
+    std::vector<std::unique_ptr<Connection>> Open;
+};
+
+Connections& Global() noexcept
+{
+    static Connections connections;
+    return connections;
+}
+
+bool IsOpen(const void* connection) noexcept
+{
+    Connections& connections = Global();
+    const std::scoped_lock lock(connections.Mutex);
+    return std::ranges::any_of(connections.Open, [&](const auto& open) noexcept { return open.get() == connection; });
+}
+} // namespace
+
+HResult Connect(const ConnectOptions* options, void** shared, void** connection) noexcept
+{
+    return GuardHResult("XApuConnect",
+                        [&]
+                        {
+                            if (shared == nullptr || connection == nullptr)
+                            {
+                                return std::bit_cast<HResult>(0x8000'4003U);
+                            }
+                            *shared = nullptr;
+                            *connection = nullptr;
+                            const uint32_t bytes = options == nullptr ? 0 : options->SharedBytes;
+                            if (bytes > kMaxSharedBytes)
+                            {
+                                return kHResultInvalidArgument;
+                            }
+                            auto open = std::make_unique<Connection>();
+                            if (bytes != 0)
+                            {
+                                open->Shared.reset(static_cast<std::byte*>(
+                                    VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+                                if (open->Shared == nullptr)
+                                {
+                                    return kHResultOutOfMemory;
+                                }
+                            }
+                            ReportPartialShim(StubKind::Win32Import, kModule, "XApuConnect",
+                                              "connected; commands are taken but not run");
+                            *shared = open->Shared.get();
+                            *connection = open.get();
+                            Connections& connections = Global();
+                            const std::scoped_lock lock(connections.Mutex);
+                            connections.Open.push_back(std::move(open));
+                            return kHResultOk;
+                        });
+}
+
+HResult Disconnect(void* connection) noexcept
+{
+    Connections& connections = Global();
+    std::unique_ptr<Connection> closed;
+    {
+        const std::scoped_lock lock(connections.Mutex);
+        const auto open = std::ranges::find_if(connections.Open, [&](const auto& candidate) noexcept
+                                               { return candidate.get() == connection; });
+        if (open == connections.Open.end())
+        {
+            return kHResultInvalidArgument;
+        }
+        closed = std::move(*open);
+        connections.Open.erase(open);
+    }
+    return kHResultOk;
+}
+
+HResult EnqueueCommand(void* connection, const void* command, uint32_t /*flags*/) noexcept
+{
+    if (command == nullptr || !IsOpen(connection))
+    {
+        return kHResultInvalidArgument;
+    }
+    ReportPartialShim(StubKind::Win32Import, kModule, "XApuEnqueueCommand", "dropped; no result comes back");
+    return kHResultOk;
+}
+
+uint32_t GetResultCount(void* /*connection*/, uint32_t /*flags*/) noexcept
+{
+    return 0;
+}
+
+HResult DequeueResult(void* /*connection*/, void* /*result*/) noexcept
+{
+    return kHResultFail;
+}
+} // namespace OpenEra::Kernel::XApu
+
+namespace OpenEra::Kernel::XDsp
+{
+namespace
+{
+constexpr std::string_view kModule = "chad.dll";
+
+// What every connection's handle points at: nothing is read through it.
+std::byte& Token() noexcept
+{
+    static std::byte token{};
+    return token;
+}
+
+HResult Accept(std::string_view symbol, const void* connection) noexcept
+{
+    if (connection != &Token())
+    {
+        return kHResultInvalidArgument;
+    }
+    ReportPartialShim(StubKind::Win32Import, kModule, symbol, "succeeds; nothing runs on an audio DSP yet");
+    return kHResultOk;
+}
+} // namespace
+
+HResult ConnectWithMaximumStreamLimit(void* /*owner*/, uint32_t /*kind*/, uint32_t /*streamLimit*/,
+                                      uint32_t /*blockBytes*/, uint32_t /*flags*/, void** connection) noexcept
+{
+    if (connection == nullptr)
+    {
+        return std::bit_cast<HResult>(0x8000'4003U);
+    }
+    *connection = &Token();
+    ReportPartialShim(StubKind::Win32Import, kModule, "XDspConnectWithMaximumStreamLimit",
+                      "connected; nothing runs on an audio DSP yet");
+    return kHResultOk;
+}
+
+HResult Disconnect(void* connection) noexcept
+{
+    return connection == &Token() ? kHResultOk : kHResultInvalidArgument;
+}
+
+HResult Activate(void* connection, uint64_t /*first*/, uint64_t /*second*/, uint64_t /*third*/) noexcept
+{
+    return Accept("XDspActivate", connection);
+}
+
+HResult Deactivate(void* connection, uint64_t /*stream*/) noexcept
+{
+    return Accept("XDspDeactivate", connection);
+}
+
+HResult SubmitCommand(void* command, void* connection) noexcept
+{
+    return command == nullptr ? kHResultInvalidArgument : Accept("XDspSubmitCommand", connection);
+}
+} // namespace OpenEra::Kernel::XDsp
+
 namespace OpenEra::Kernel
 {
 bool RegisterAudioShims(ShimRegistry& shims)
 {
-    ShimModule module("AcpHal.dll", StubKind::Win32Import);
-    return module.Export("ApuCreateHeap", ToShimProc(&Apu::CreateHeapShim)) &&
-           module.Export("ApuAlloc", ToShimProc(&Apu::AllocShim)) &&
-           module.Export("ApuFree", ToShimProc(&Apu::FreeShim)) &&
-           module.Export("ApuIsVirtualAddressValid", ToShimProc(&Apu::IsVirtualAddressValidShim)) &&
-           module.Export("ApuMapVirtualAddress", ToShimProc(&Apu::MapVirtualAddressShim)) &&
-           module.Export("ApuMapApuAddress", ToShimProc(&Apu::MapApuAddressShim)) && shims.Register(std::move(module));
+    ShimModule acpHal("AcpHal.dll", StubKind::Win32Import);
+    ShimModule xapu("xapu.dll", StubKind::Win32Import);
+    ShimModule chad("chad.dll", StubKind::Win32Import);
+    return acpHal.Export("ApuCreateHeap", ToShimProc(&Apu::CreateHeapShim)) &&
+           acpHal.Export("ApuAlloc", ToShimProc(&Apu::AllocShim)) &&
+           acpHal.Export("ApuFree", ToShimProc(&Apu::FreeShim)) &&
+           acpHal.Export("ApuIsVirtualAddressValid", ToShimProc(&Apu::IsVirtualAddressValidShim)) &&
+           acpHal.Export("ApuMapVirtualAddress", ToShimProc(&Apu::MapVirtualAddressShim)) &&
+           acpHal.Export("ApuMapApuAddress", ToShimProc(&Apu::MapApuAddressShim)) &&
+           acpHal.Export("AcpHalAllocateShapeContexts", ToShimProc(&AcpHal::AllocateShapeContexts)) &&
+           acpHal.Export("AcpHalReleaseShapeContexts", ToShimProc(&AcpHal::ReleaseShapeContexts)) &&
+           acpHal.Export("AcpHalCreate", ToShimProc(&AcpHal::Create)) &&
+           xapu.Export("XApuConnect", ToShimProc(&XApu::Connect)) &&
+           xapu.Export("XApuDisconnect", ToShimProc(&XApu::Disconnect)) &&
+           xapu.Export("XApuEnqueueCommand", ToShimProc(&XApu::EnqueueCommand)) &&
+           xapu.Export("XApuGetResultCount", ToShimProc(&XApu::GetResultCount)) &&
+           xapu.Export("XApuDequeueResult", ToShimProc(&XApu::DequeueResult)) &&
+           chad.Export("XDspConnectWithMaximumStreamLimit", ToShimProc(&XDsp::ConnectWithMaximumStreamLimit)) &&
+           chad.Export("XDspDisconnect", ToShimProc(&XDsp::Disconnect)) &&
+           chad.Export("XDspActivate", ToShimProc(&XDsp::Activate)) &&
+           chad.Export("XDspDeactivate", ToShimProc(&XDsp::Deactivate)) &&
+           chad.Export("XDspSubmitCommand", ToShimProc(&XDsp::SubmitCommand)) && shims.Register(std::move(acpHal)) &&
+           shims.Register(std::move(xapu)) && shims.Register(std::move(chad));
 }
 } // namespace OpenEra::Kernel
