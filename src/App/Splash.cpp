@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <numbers>
 #include <span>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -26,6 +27,8 @@ constexpr UINT_PTR kFrameTimer = 1;
 constexpr UINT kFrameMs = 16;
 // Title windows are looked for every few frames until one shows.
 constexpr int kSearchEvery = 6;
+// The most of a display name the status shows.
+constexpr size_t kLongestName = 40;
 
 // The timeline, in seconds.
 constexpr double kFadeIn = 0.25;
@@ -661,6 +664,32 @@ struct SplashScreen::State
         DeleteObject(background);
     }
 };
+
+[[gsl::suppress("type.1")]] std::wstring SplashStatus(std::string_view displayName)
+{
+    constexpr std::wstring_view kStarting = L"Starting ";
+    constexpr std::string_view kSpace = " \t\r\n";
+    const auto first = displayName.find_first_not_of(kSpace);
+    const auto last = displayName.find_last_not_of(kSpace);
+    const auto name =
+        first == std::string_view::npos ? std::string_view{} : displayName.substr(first, last - first + 1);
+    const int length = name.empty() || name.starts_with("ms-resource:")
+                           ? 0
+                           : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
+                                                 static_cast<int>(name.size()), nullptr, 0);
+    if (length <= 0)
+    {
+        return std::wstring(kStarting) + L"the title";
+    }
+    std::wstring wide(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), wide.data(), length);
+    if (wide.size() > kLongestName)
+    {
+        wide.resize(kLongestName - 1);
+        wide += L'\x2026';
+    }
+    return std::wstring(kStarting) + wide;
+}
 
 SplashScreen::SplashScreen(std::wstring status, std::wstring version)
     : m_state(std::make_unique<State>())

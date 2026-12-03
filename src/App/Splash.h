@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace OpenEra::App
 {
@@ -17,6 +18,10 @@ struct SplashFrame
     bool Done = false;  // Faded out.
 };
 [[nodiscard]] SplashFrame SplashFrameAt(double seconds, std::optional<double> dismissed) noexcept;
+
+// The splash's status line for a title with `displayName` (UTF-8, from its config): "Starting <name>", or
+// "Starting the title" when it has none or names a resource. Long names are cut short.
+[[nodiscard]] std::wstring SplashStatus(std::string_view displayName);
 
 // An animated OpenEra splash over a console title's window while it starts: the OpenEra mark drawing
 // itself in, the wordmark, a loading line and `status`. It appears once the title shows its first window,
