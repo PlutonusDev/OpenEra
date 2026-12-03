@@ -57,7 +57,7 @@ Results are collected through the [compatibility report](https://github.com/Plut
 
 | Title | Platform | Version | Furthest point | Report |
 | :--- | :--- | :--- | :--- | :--- |
-| A retail title | Xbox Series X\|S | — | Streams its startup data and presents frames, still empty: 3,059 of its 3,138 shaders are recompiled and read memory, but not yet textures or typed buffers (#219, #229); stops on an engine table entry that was never filled in (#191), or sometimes first on a GPU hang in a recompiled draw (#232) | #166 |
+| A retail title | Xbox Series X\|S | — | Streams its startup data and presents frames, still empty: 3,059 of its 3,138 shaders are recompiled and read memory, but not yet textures or typed buffers (#219, #229); stops when the GPU hangs on a draw that follows a clear (#232) | #166 |
 
 ## API matrix
 

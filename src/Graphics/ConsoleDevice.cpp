@@ -25,6 +25,7 @@
 #include <wrl/client.h>
 
 #include "Core/Logger.h"
+#include "Graphics/ConsoleFormats.h"
 #include "Graphics/DeviceDiagnostics.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/DxilContainer.h"
@@ -556,6 +557,35 @@ template <typename Clear>
     list.ResourceBarrier(1, &barrier);
 }
 
+// A format as the desktop takes it (DesktopFormat): console-only depth formats become desktop ones.
+DXGI_FORMAT ToDesktopFormat(DXGI_FORMAT format) noexcept
+{
+    return static_cast<DXGI_FORMAT>(DesktopFormat(static_cast<uint32_t>(format)));
+}
+
+D3D12_RESOURCE_DESC WithDesktopFormat(D3D12_RESOURCE_DESC desc) noexcept
+{
+    desc.Format = ToDesktopFormat(desc.Format);
+    return desc;
+}
+
+// A clear value in the format the resource is created with on the desktop; nothing for none.
+std::optional<D3D12_CLEAR_VALUE> DesktopClear(const D3D12_CLEAR_VALUE* clear) noexcept
+{
+    if (clear == nullptr)
+    {
+        return std::nullopt;
+    }
+    D3D12_CLEAR_VALUE desktop = *clear;
+    desktop.Format = ToDesktopFormat(clear->Format);
+    return desktop;
+}
+
+const D3D12_CLEAR_VALUE* Pointer(const std::optional<D3D12_CLEAR_VALUE>& value) noexcept
+{
+    return value ? &*value : nullptr;
+}
+
 // A console resource description as the desktop takes it. The desktop's flags are the low byte; console-only
 // ones above it (0x20000 observed) are dropped. Layouts past the desktop's are console tilings (0x105
 // observed on 3D textures), which become UNKNOWN so the desktop picks its own.
@@ -563,7 +593,7 @@ D3D12_RESOURCE_DESC DesktopDescription(const D3D12_RESOURCE_DESC& console, std::
 {
     constexpr auto kDesktopFlags = static_cast<D3D12_RESOURCE_FLAGS>(0xFF);
     constexpr auto kLastDesktopLayout = D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
-    D3D12_RESOURCE_DESC desktop = console;
+    D3D12_RESOURCE_DESC desktop = WithDesktopFormat(console);
     desktop.Flags = console.Flags & kDesktopFlags;
     if (console.Layout > kLastDesktopLayout)
     {
@@ -1702,26 +1732,33 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommittedResource(const StandIn* self, con
         }
         desktopState = D3D12_RESOURCE_STATE_COMMON;
     }
+    const std::optional<D3D12_RESOURCE_DESC> desktopDesc =
+        desc == nullptr ? std::nullopt : std::optional(WithDesktopFormat(*desc));
+    const std::optional<D3D12_CLEAR_VALUE> desktopClear = DesktopClear(clear);
     const HRESULT created = CreateChild<ID3D12Resource>(
         Kind::Resource, riid, resource, "device::CreateCommittedResource",
-        [&](ComPtr<ID3D12Resource>& created) noexcept
+        [&](ComPtr<ID3D12Resource>& created)
         {
-            HRESULT result =
-                device->CreateCommittedResource(heap, flags, desc, desktopState, clear, IID_PPV_ARGS(&created));
+            const D3D12_RESOURCE_DESC* const desktopDescription = desktopDesc ? &*desktopDesc : nullptr;
+            const D3D12_CLEAR_VALUE* const desktopClearValue = Pointer(desktopClear);
+            HRESULT result = device->CreateCommittedResource(heap, flags, desktopDescription, desktopState,
+                                                             desktopClearValue, IID_PPV_ARGS(&created));
             if (FAILED(result) && (flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0)
             {
                 Record("device::CreateCommittedResource ALLOW_DISPLAY", "refused by the desktop; dropped");
-                result = device->CreateCommittedResource(heap, flags & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, desc,
-                                                         desktopState, clear, IID_PPV_ARGS(&created));
+                result =
+                    device->CreateCommittedResource(heap, flags & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, desktopDescription,
+                                                    desktopState, desktopClearValue, IID_PPV_ARGS(&created));
             }
-            if (FAILED(result) && desc != nullptr)
+            if (FAILED(result) && desktopDescription != nullptr)
             {
-                const D3D12_RESOURCE_DESC fitted = WithoutUnsupportedUses(*desc, "device::CreateCommittedResource");
+                const D3D12_RESOURCE_DESC fitted =
+                    WithoutUnsupportedUses(*desktopDescription, "device::CreateCommittedResource");
                 const bool cleared = (fitted.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                                                       D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
                 result =
                     device->CreateCommittedResource(heap, flags & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, &fitted, desktopState,
-                                                    cleared ? clear : nullptr, IID_PPV_ARGS(&created));
+                                                    cleared ? desktopClearValue : nullptr, IID_PPV_ARGS(&created));
             }
             return result;
         });
@@ -1771,8 +1808,9 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResourceX(const StandIn* self, D3D12
         Kind::Resource, riid, resource, "device::CreatePlacedResourceX",
         [&](ComPtr<ID3D12Resource>& placed) noexcept
         {
-            const HRESULT result =
-                UnifiedMemory::Instance().CreatePlacedResource(address, *desc, state, clear, placed, offset);
+            const auto desktopClear = DesktopClear(clear);
+            const HRESULT result = UnifiedMemory::Instance().CreatePlacedResource(
+                address, WithDesktopFormat(*desc), state, Pointer(desktopClear), placed, offset);
             if (FAILED(result))
             {
                 try
@@ -1850,13 +1888,16 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
                                      .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
                                      .CreationNodeMask = 0,
                                      .VisibleNodeMask = 0};
-    const HRESULT created = CreateChild<ID3D12Resource>(
-        Kind::Resource, riid, resource, "device::CreateResourceAtAddress",
-        [&](ComPtr<ID3D12Resource>& standIn) noexcept
-        {
-            return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                                   cleared ? clear : nullptr, IID_PPV_ARGS(&standIn));
-        });
+    const D3D12_RESOURCE_DESC desktopDesc = WithDesktopFormat(desc);
+    const auto desktopClear = DesktopClear(clear);
+    const HRESULT created =
+        CreateChild<ID3D12Resource>(Kind::Resource, riid, resource, "device::CreateResourceAtAddress",
+                                    [&](ComPtr<ID3D12Resource>& standIn)
+                                    {
+                                        return device->CreateCommittedResource(
+                                            &heap, D3D12_HEAP_FLAG_NONE, &desktopDesc, D3D12_RESOURCE_STATE_COMMON,
+                                            cleared ? Pointer(desktopClear) : nullptr, IID_PPV_ARGS(&standIn));
+                                    });
     if (SUCCEEDED(created) && resource != nullptr && *resource != nullptr)
     {
         static_cast<StandIn*>(*resource)->TitleAddress.store(address);
@@ -1922,7 +1963,12 @@ DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RE
     const auto desktop = DesktopHandle(handle, "device::CreateRenderTargetView");
     if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
-        device->CreateRenderTargetView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
+        auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
+        if (view)
+        {
+            view->Format = ToDesktopFormat(view->Format);
+        }
+        device->CreateRenderTargetView(Unwrap<ID3D12Resource>(resource), view ? &*view : nullptr, *desktop);
         ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource));
     }
 }
@@ -1935,7 +1981,12 @@ DeviceCreateShaderResourceView(const StandIn* self, void* resource, const D3D12_
     const auto desktop = DesktopHandle(handle, "device::CreateShaderResourceView");
     if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
-        device->CreateShaderResourceView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
+        auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
+        if (view)
+        {
+            view->Format = ToDesktopFormat(view->Format);
+        }
+        device->CreateShaderResourceView(Unwrap<ID3D12Resource>(resource), view ? &*view : nullptr, *desktop);
     }
 }
 
@@ -2502,6 +2553,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desktop = *desc;
     desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
+    desktop.DSVFormat = ToDesktopFormat(desktop.DSVFormat);
+    std::ranges::transform(desktop.RTVFormats, std::begin(desktop.RTVFormats), ToDesktopFormat);
     std::vector<std::vector<std::byte>> kept;
     std::optional<PipelineUserData> userData;
     if (!ResolveShader(desktop.VS, kept, &userData, &PipelineUserData::Vertex) ||
@@ -2711,7 +2764,12 @@ DeviceCreateDepthStencilView(const StandIn* self, void* resource, const D3D12_DE
     const auto desktop = DesktopHandle(handle, "device::CreateDepthStencilView");
     if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
-        device->CreateDepthStencilView(Unwrap<ID3D12Resource>(resource), desc, *desktop);
+        auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
+        if (view)
+        {
+            view->Format = ToDesktopFormat(view->Format);
+        }
+        device->CreateDepthStencilView(Unwrap<ID3D12Resource>(resource), view ? &*view : nullptr, *desktop);
         ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource));
     }
 }
@@ -2935,17 +2993,23 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResource(const StandIn* self, void* 
     }
     const HRESULT placed = CreateChild<ID3D12Resource>(
         Kind::Resource, riid, resource, "device::CreatePlacedResource",
-        [&](ComPtr<ID3D12Resource>& created) noexcept
+        [&](ComPtr<ID3D12Resource>& created)
         {
-            HRESULT result = device->CreatePlacedResource(Unwrap<ID3D12Heap>(heap), offset, desc, state, clear,
-                                                          IID_PPV_ARGS(&created));
-            if (FAILED(result) && desc != nullptr)
+            const std::optional<D3D12_RESOURCE_DESC> desktopDesc =
+                desc == nullptr ? std::nullopt : std::optional(WithDesktopFormat(*desc));
+            const auto desktopClear = DesktopClear(clear);
+            const D3D12_CLEAR_VALUE* const desktopClearValue = Pointer(desktopClear);
+            const D3D12_RESOURCE_DESC* const desktopDescription = desktopDesc ? &*desktopDesc : nullptr;
+            HRESULT result = device->CreatePlacedResource(Unwrap<ID3D12Heap>(heap), offset, desktopDescription, state,
+                                                          desktopClearValue, IID_PPV_ARGS(&created));
+            if (FAILED(result) && desktopDescription != nullptr)
             {
-                const D3D12_RESOURCE_DESC fitted = WithoutUnsupportedUses(*desc, "device::CreatePlacedResource");
+                const D3D12_RESOURCE_DESC fitted =
+                    WithoutUnsupportedUses(*desktopDescription, "device::CreatePlacedResource");
                 const bool cleared = (fitted.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                                                       D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
                 result = device->CreatePlacedResource(Unwrap<ID3D12Heap>(heap), offset, &fitted, state,
-                                                      cleared ? clear : nullptr, IID_PPV_ARGS(&created));
+                                                      cleared ? desktopClearValue : nullptr, IID_PPV_ARGS(&created));
             }
             return result;
         });
@@ -3231,6 +3295,22 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
                 }
                 std::memcpy(value.data(), &shader, sizeof(shader));
             }
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT)
+            {
+                DXGI_FORMAT format{};
+                const auto value = stream.subspan(offset + sizeof(uint32_t), sizeof(format));
+                std::memcpy(&format, value.data(), sizeof(format));
+                format = ToDesktopFormat(format);
+                std::memcpy(value.data(), &format, sizeof(format));
+            }
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS)
+            {
+                D3D12_RT_FORMAT_ARRAY formats{};
+                const auto value = stream.subspan(offset + sizeof(uint32_t), sizeof(formats));
+                std::memcpy(&formats, value.data(), sizeof(formats));
+                std::ranges::transform(formats.RTFormats, std::begin(formats.RTFormats), ToDesktopFormat);
+                std::memcpy(value.data(), &formats, sizeof(formats));
+            }
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
             {
                 void* signature = nullptr;
@@ -3279,8 +3359,13 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
     const auto desktop = DesktopHandle(handle, "device::CreateUnorderedAccessView");
     if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
     {
-        device->CreateUnorderedAccessView(Unwrap<ID3D12Resource>(resource), Unwrap<ID3D12Resource>(counter), desc,
-                                          *desktop);
+        auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
+        if (view)
+        {
+            view->Format = ToDesktopFormat(view->Format);
+        }
+        device->CreateUnorderedAccessView(Unwrap<ID3D12Resource>(resource), Unwrap<ID3D12Resource>(counter),
+                                          view ? &*view : nullptr, *desktop);
     }
 }
 

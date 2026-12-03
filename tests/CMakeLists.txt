@@ -18,6 +18,7 @@ add_executable(OpenEraTests
     AudioShimTests.cpp
     ByteReaderTests.cpp
     ConfigTests.cpp
+    ConsoleFormatsTests.cpp
     CpuEmulationTests.cpp
     CrashReportingTests.cpp
     CrtFileTests.cpp
