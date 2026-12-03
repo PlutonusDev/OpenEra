@@ -11,6 +11,11 @@ add_library(OpenEraGraphics STATIC
     DxilContainer.cpp
     GraphicsShims.h
     GraphicsShims.cpp
+    NativeProgram.h
+    NativeProgram.cpp
+    Rdna2.h
+    Rdna2.cpp
+    Rdna2Opcodes.inc
     ConsoleDevice.h
     ConsoleDevice.cpp
     ShaderCache.h

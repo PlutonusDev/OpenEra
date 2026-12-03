@@ -1,4 +1,5 @@
 // openera: command-line launcher for unpacked title folders.
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>
@@ -6,12 +7,16 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <Windows.h>
@@ -401,6 +406,18 @@ void ConfigureShaders(const Config& config, const std::optional<std::string>& id
                 directory.string());
 }
 
+// The opcodes untranslated native code uses, most used first: "<instructions> <encoding> <mnemonic>" a line.
+void WriteOpcodeReport(const std::filesystem::path& path, const std::map<std::string, size_t>& opcodes)
+{
+    std::vector<std::pair<std::string, size_t>> sorted(opcodes.begin(), opcodes.end());
+    std::ranges::stable_sort(sorted, std::greater{}, &std::pair<std::string, size_t>::second);
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& [opcode, count] : sorted)
+    {
+        out << std::format("{} {}\x0A", count, opcode);
+    }
+}
+
 // openera bake: translates the console shaders the cache has met (and with --scan, those in the title's files).
 int Bake(const CommandLine& line, const std::optional<std::string>& identity, Logger& logger)
 {
@@ -427,6 +444,13 @@ int Bake(const CommandLine& line, const std::optional<std::string>& identity, Lo
     for (const auto& [reason, count] : result.Reasons)
     {
         logger.Info("Bake: {} not translated: {}", count, reason);
+    }
+    if (result.NativeDecoded != 0)
+    {
+        const auto report = cache.Directory() / "NativeOpcodes.txt";
+        WriteOpcodeReport(report, result.NativeOpcodes);
+        logger.Info("Bake: native code of {} untranslated shaders is {} instructions using {} opcodes, counted in {}",
+                    result.NativeDecoded, result.NativeInstructions, result.NativeOpcodes.size(), report.string());
     }
     if (result.Shaders == 0)
     {
