@@ -1,8 +1,14 @@
 #include "ShaderTranslator.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string>
+#include <string_view>
+
+#include "Graphics/Bitcode.h"
+#include "Graphics/DxilContainer.h"
 
 namespace OpenEra::Graphics
 {
@@ -17,6 +23,52 @@ std::optional<uint32_t> ReadWord(std::span<const std::byte> bytes, size_t offset
     uint32_t value = 0;
     std::memcpy(&value, bytes.subspan(offset).data(), sizeof(value));
     return value;
+}
+
+// The only functions a module handed to a desktop driver may declare: DXIL operations. Console intrinsics
+// ("xbox.*") and bare LLVM intrinsics are left to the translator (#55).
+constexpr std::string_view kDxilOperation = "dx.op.";
+
+bool DesktopDeclarations(std::span<const std::string> declared) noexcept
+{
+    return std::ranges::all_of(declared, [](const std::string& name) { return name.starts_with(kDxilOperation); });
+}
+
+// A desktop container from the DXIL a native shader carries beside its native code: the program header and
+// bitcode alone in its DXIL part, every other part as it was, and a new digest.
+[[gsl::suppress("type.1")]] ShaderTranslation FromCarriedDxil(std::span<const std::byte> container)
+{
+    auto parts = ReadContainer(container);
+    if (!parts)
+    {
+        return {.Dxil = {}, .Reason = "the container can't be read"};
+    }
+    const auto dxil = std::ranges::find(*parts, kDxilPart, &ContainerPart::FourCc);
+    const auto bitcode = dxil == parts->end() ? std::nullopt : ProgramBitcode(dxil->Data);
+    if (!bitcode)
+    {
+        return {.Dxil = {}, .Reason = "console GPU code with no DXIL beside it isn't translated yet (#55)"};
+    }
+    const auto declared = DeclaredFunctions(*bitcode);
+    if (!declared)
+    {
+        return {.Dxil = {}, .Reason = "the DXIL beside its console GPU code can't be read"};
+    }
+    if (!DesktopDeclarations(*declared))
+    {
+        return {.Dxil = {}, .Reason = "the DXIL beside its console GPU code uses console intrinsics (#55)"};
+    }
+    ProgramHeader header{};
+    std::memcpy(&header, dxil->Data.data(), sizeof(header));
+    const size_t padded = (bitcode->size() + 3) / 4 * 4;
+    header.BitcodeOffset = sizeof(ProgramHeader) - kBitcodeOffsetBase;
+    header.BitcodeSize = static_cast<uint32_t>(bitcode->size());
+    header.SizeInWords = static_cast<uint32_t>((sizeof(ProgramHeader) + padded) / 4);
+    std::vector<std::byte> program(sizeof(ProgramHeader) + padded);
+    std::memcpy(program.data(), &header, sizeof(header));
+    std::ranges::copy(*bitcode, program.begin() + sizeof(ProgramHeader));
+    dxil->Data = program;
+    return {.Dxil = WriteContainer(*parts), .Reason = {}};
 }
 } // namespace
 
@@ -56,6 +108,6 @@ ShaderTranslation TranslateNativeShader(std::span<const std::byte> container)
     {
         return {.Dxil = {}, .Reason = "not a native console shader"};
     }
-    return {.Dxil = {}, .Reason = "console GPU code isn't translated to DXIL yet (#55)"};
+    return FromCarriedDxil(container);
 }
 } // namespace OpenEra::Graphics
