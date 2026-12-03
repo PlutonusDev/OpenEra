@@ -76,7 +76,8 @@ public:
     bool AttachDevice(ID3D12Device& device);
 
     // Committed, zero-filled memory at `address` (or anywhere if null), aligned to at least
-    // `alignment` and ending below `limit` (if not 0), or null with the last error set.
+    // `alignment` and ending below `limit` (if not 0), or null with the last error set. A placeholder at
+    // `address` is replaced, and is a placeholder again once the memory is freed.
     [[nodiscard]] void* Allocate(void* address, uint64_t size, uint64_t alignment, uint64_t limit,
                                  bool writeCombined) noexcept;
     // VirtualFree for unified memory. False if `address` isn't in it; otherwise `result` is what
@@ -161,6 +162,7 @@ private:
     void* AllocateSpanning(void* address, uint64_t size, uint64_t alignment, uint64_t limit);
     struct PagesFreer
     {
+        uint64_t Placeholder = 0; // The pages' size, if they replaced a placeholder and go back to one.
         void operator()(void* pages) const noexcept;
     };
     using UniquePages = std::unique_ptr<void, PagesFreer>;

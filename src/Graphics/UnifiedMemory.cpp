@@ -100,7 +100,7 @@ VirtualAlloc2Function* VirtualAlloc2Proc() noexcept
 
 void UnifiedMemory::PagesFreer::operator()(void* pages) const noexcept
 {
-    VirtualFree(pages, 0, MEM_RELEASE);
+    VirtualFree(pages, Placeholder, Placeholder != 0 ? MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER : MEM_RELEASE);
 }
 
 struct UnifiedMemory::Arena
@@ -534,6 +534,13 @@ void* UnifiedMemory::AllocatePages(void* address, uint64_t size, uint64_t alignm
         const bool dedicated = address != nullptr || size > kLargestShared;
         const uint64_t bytes = dedicated ? size : kArenaBytes;
         UniquePages pages(AllocateAt(address, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, alignment, limit));
+        if (!pages && address != nullptr)
+        {
+            // A placeholder there (graphics memory reserved and committed in separate calls) is replaced.
+            pages = UniquePages(
+                AllocateAt(address, bytes, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, 0, 0),
+                PagesFreer{.Placeholder = bytes});
+        }
         arena = pages ? NewPageArena(std::move(pages), bytes, dedicated, &lock) : nullptr;
         title = arena == nullptr ? std::nullopt : arena->Free.Allocate(size, alignment);
         if (!title)
@@ -909,7 +916,7 @@ void UnifiedMemory::Release(Block block)
     {
         return;
     }
-    if (arena.Spanning)
+    if (arena.Spanning || arena.Pages.get_deleter().Placeholder != 0)
     {
         DestroyArena(arena);
         return;
