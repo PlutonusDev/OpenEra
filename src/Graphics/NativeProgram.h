@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -44,8 +45,9 @@ inline constexpr uint32_t kCompressedProgramKind = 13;
 
 struct NativeProgram
 {
-    uint32_t ProgramVersion = 0; // The program header's: shader kind and model.
-    std::vector<uint32_t> Code;  // RDNA2 machine code.
+    uint32_t ProgramVersion = 0;           // The program header's: shader kind and model.
+    std::vector<uint32_t> Code;            // RDNA2 machine code.
+    std::array<uint32_t, 3> ThreadGroup{}; // Compute shaders' [numthreads], from the FSSM block.
 };
 
 // The native GPU code a console shader container carries; nothing if it has none this can read.

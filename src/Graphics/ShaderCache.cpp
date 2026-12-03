@@ -5,12 +5,14 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -133,12 +135,12 @@ std::string ToHex(const ShaderHash& hash)
 
 std::optional<std::vector<std::byte>> ShaderCache::Find(const ShaderHash& hash) const
 {
-    return ReadBytes(m_directory / "Dxil" / (ToHex(hash) + ".dxil"));
+    return ReadBytes(m_directory / kTranslationFolder / (ToHex(hash) + ".dxil"));
 }
 
 bool ShaderCache::Store(const ShaderHash& hash, std::span<const std::byte> dxil) const
 {
-    return WriteBytes(m_directory / "Dxil" / (ToHex(hash) + ".dxil"), dxil);
+    return WriteBytes(m_directory / kTranslationFolder / (ToHex(hash) + ".dxil"), dxil);
 }
 
 bool ShaderCache::Remember(const ShaderHash& hash, std::span<const std::byte> container) const
@@ -180,6 +182,20 @@ void ResetShaderCache() noexcept
     active.Mode = ShaderMode::Off;
 }
 
+namespace
+{
+std::atomic<UnsupportedInstructionHandler>& UnsupportedHandler() noexcept
+{
+    static std::atomic<UnsupportedInstructionHandler> handler{nullptr};
+    return handler;
+}
+} // namespace
+
+void SetUnsupportedInstructionHandler(UnsupportedInstructionHandler handler) noexcept
+{
+    UnsupportedHandler().store(handler);
+}
+
 std::optional<std::vector<std::byte>> ResolveNativeShader(std::span<const std::byte> container) noexcept
 {
     try
@@ -204,6 +220,13 @@ std::optional<std::vector<std::byte>> ResolveNativeShader(std::span<const std::b
         if (mode == ShaderMode::Runtime)
         {
             auto translation = TranslateNativeShader(container);
+            if (const auto handler = UnsupportedHandler().load())
+            {
+                for (const auto& mnemonic : translation.Unsupported)
+                {
+                    handler(mnemonic);
+                }
+            }
             if (!translation.Dxil.empty())
             {
                 // Used now even if it can't be kept.
@@ -291,9 +314,45 @@ std::optional<std::vector<std::byte>> ResolveNativeShader(std::span<const std::b
     return found;
 }
 
+namespace
+{
+// One per processor, as far as free memory allows: compiling a large translated shader takes up to about 1 GiB.
+[[gsl::suppress("type.1")]] unsigned DefaultJobs() noexcept
+{
+    const unsigned processors = std::max(1U, std::thread::hardware_concurrency());
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory) == FALSE)
+    {
+        return processors;
+    }
+    constexpr uint64_t kPerJob = uint64_t{1} << 30;
+    return static_cast<unsigned>(std::clamp<uint64_t>(memory.ullAvailPhys / kPerJob, 1, processors));
+}
+
+// Largest first, so the longest compiles start early rather than leaving one thread busy at the end.
+void LargestFirst(std::vector<std::filesystem::path>& paths)
+{
+    std::vector<std::pair<uintmax_t, std::filesystem::path>> sized;
+    sized.reserve(paths.size());
+    for (auto& path : paths)
+    {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path, error);
+        sized.emplace_back(error ? 0 : size, std::move(path));
+    }
+    std::ranges::stable_sort(sized, std::greater{}, [](const auto& entry) { return entry.first; });
+    for (size_t index = 0; index < sized.size(); ++index)
+    {
+        paths.at(index) = std::move(sized.at(index).second);
+    }
+}
+} // namespace
+
 BakeResult BakeShaders(const ShaderCache& cache, unsigned jobs)
 {
-    const auto paths = cache.Remembered();
+    auto paths = cache.Remembered();
+    LargestFirst(paths);
     BakeResult result;
     result.Shaders = paths.size();
     std::mutex lock;
@@ -311,7 +370,7 @@ BakeResult BakeShaders(const ShaderCache& cache, unsigned jobs)
                 continue;
             }
             std::error_code error;
-            if (std::filesystem::exists(cache.Directory() / "Dxil" / (ToHex(*hash) + ".dxil"), error))
+            if (std::filesystem::exists(cache.Directory() / kTranslationFolder / (ToHex(*hash) + ".dxil"), error))
             {
                 const std::scoped_lock guard(lock);
                 ++result.AlreadyCached;
@@ -322,6 +381,10 @@ BakeResult BakeShaders(const ShaderCache& cache, unsigned jobs)
             const auto native = stored ? std::nullopt : ReadNativeProgram(*container);
             const auto decoded = native ? DecodeRdna2Program(native->Code) : std::nullopt;
             const std::scoped_lock guard(lock);
+            for (const auto& mnemonic : translation.Unsupported)
+            {
+                ++result.Unsupported[mnemonic];
+            }
             if (decoded)
             {
                 ++result.NativeDecoded;
@@ -340,11 +403,14 @@ BakeResult BakeShaders(const ShaderCache& cache, unsigned jobs)
             else
             {
                 ++result.Untranslated;
-                ++result.Reasons[translation.Dxil.empty() ? translation.Reason : "couldn't be written"];
+                const std::string reason = translation.Detail.empty()
+                                               ? translation.Reason
+                                               : std::format("{} ({})", translation.Reason, translation.Detail);
+                ++result.Reasons[translation.Dxil.empty() ? reason : "couldn't be written"];
             }
         }
     };
-    const unsigned threads = std::clamp<unsigned>(jobs == 0 ? std::thread::hardware_concurrency() : jobs, 1,
+    const unsigned threads = std::clamp<unsigned>(jobs == 0 ? DefaultJobs() : jobs, 1,
                                                   static_cast<unsigned>(std::max<size_t>(paths.size(), 1)));
     {
         std::vector<std::jthread> workers;

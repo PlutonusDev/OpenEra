@@ -29,6 +29,8 @@ constexpr uint32_t kBlockMagic = FourCc('F', 'S', 'S', 'M');
 constexpr size_t kCodeRangeOffset = 0xC0;
 constexpr size_t kCodeBase = 0x10;
 constexpr uint32_t kLargestBlock = 64U << 20;
+// Where an FSSM block gives a compute shader's thread group size.
+constexpr size_t kThreadGroupOffset = 0x13C;
 
 std::optional<std::span<const std::byte>> CompressedProgram(std::span<const std::byte> dxilPart) noexcept
 {
@@ -89,6 +91,10 @@ std::optional<NativeProgram> ReadNativeProgram(std::span<const std::byte> contai
     const auto code =
         std::span<const std::byte>(block).subspan(kCodeBase + static_cast<size_t>(*offset), static_cast<size_t>(*size));
     std::memcpy(native.Code.data(), code.data(), code.size());
+    if (const auto group = ReadAt<std::array<uint32_t, 3>>(block, kThreadGroupOffset))
+    {
+        native.ThreadGroup = *group;
+    }
     return native;
 }
 } // namespace OpenEra::Graphics
