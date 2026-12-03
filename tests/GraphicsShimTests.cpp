@@ -1172,12 +1172,36 @@ TEST_CASE("Console samplers, page pools, fence addresses and resource descriptio
     CHECK(FromShimProc<Unregister>(slot(device, 75))(device, pool) == S_OK);
     CHECK(FromShimProc<Unregister>(slot(device, 75))(device, pool) == E_INVALIDARG);
 
-    // device 57 and 67: console pipeline descriptions are refused with `out` null.
-    void* pipeline = &pool;
+    // device 67 and 57: pipelines from native code are stand-ins; descriptions with no code are refused.
+    const std::array<std::byte, 0x200> code{};
+    const auto codeAddress = std::bit_cast<uint64_t>(code.data());
+    std::array<uint64_t, 9> compute{}; // Root signature, header, shader record, code, metadata.
+    compute.at(5) = codeAddress;
+    compute.at(6) = code.size();
+    std::array<uint64_t, 34> graphics{}; // Root signature, state, input layout, seven stages, one more word.
+    graphics.at(9) = codeAddress;
+    graphics.at(10) = code.size();
     using ConsolePipeline = HRESULT STDMETHODCALLTYPE(void*, const void*, REFIID, void**);
-    CHECK(FromShimProc<ConsolePipeline>(slot(device, 67))(device, sampler.data(), __uuidof(ID3D12PipelineState),
-                                                          &pipeline) == E_NOTIMPL);
-    CHECK(pipeline == nullptr);
+    for (const auto& [index, description] : {std::pair{size_t{67}, static_cast<const void*>(compute.data())},
+                                             std::pair{size_t{57}, static_cast<const void*>(graphics.data())}})
+    {
+        void* pipeline = nullptr; // NOLINT(misc-const-correctness): written by the call.
+        REQUIRE(FromShimProc<ConsolePipeline>(slot(device, index))(device, description, __uuidof(ID3D12PipelineState),
+                                                                   &pipeline) == S_OK);
+        REQUIRE(pipeline != nullptr);
+        CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(pipeline, 2))(pipeline) == 0);
+    }
+    CHECK(hits("device::CreateNativeComputePipeline native shaders") == 1);
+    CHECK(hits("device::CreateNativeGraphicsPipeline native shaders") == 1);
+    void* refused = &pool;
+    const std::array<uint64_t, 34> empty{};
+    CHECK(FromShimProc<ConsolePipeline>(slot(device, 67))(device, empty.data(), __uuidof(ID3D12PipelineState),
+                                                          &refused) == E_INVALIDARG);
+    CHECK(refused == nullptr);
+    refused = &pool;
+    CHECK(FromShimProc<ConsolePipeline>(slot(device, 57))(device, empty.data(), __uuidof(ID3D12PipelineState),
+                                                          &refused) == E_INVALIDARG);
+    CHECK(refused == nullptr);
 
     // fence 12: the fence's value in memory, kept up to date by CPU and GPU signals.
     void* fence = nullptr; // NOLINT(misc-const-correctness): written by the call.
@@ -1252,7 +1276,8 @@ TEST_CASE("Console samplers, page pools, fence addresses and resource descriptio
                                                                              UINT, UINT, const D3D12_RESOURCE_DESC*);
     FromShimProc<AllocationInfo>(slot(device, 25))(&info, device, 0, 1, &unordered);
     CHECK(info.SizeInBytes != UINT64_MAX);
-    CHECK(hits("device::slot067") == 1);
+    CHECK(hits("device::CreateNativeComputePipeline") == 1);
+    CHECK(hits("device::CreateNativeGraphicsPipeline") == 1);
 
     for (void* const object : {resource, queue, fence, heap, device})
     {

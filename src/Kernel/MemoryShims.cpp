@@ -520,12 +520,18 @@ LPVOID WINAPI XMemVirtualAllocShim(LPVOID address, SIZE_T size, DWORD allocation
                     }
                 }
                 // A title's own placeholders have physical pages mapped into them, which are GPU-visible.
-                if ((flags.AllocationType & kMemReservePlaceholder) == 0)
+                if ((flags.AllocationType & kMemReservePlaceholder) != 0)
                 {
-                    ReportPartialShim(StubKind::Win32Import, "xmem", "XMemVirtualAlloc GPU-visible",
-                                      graphics == nullptr ? "no graphics memory yet; plain memory"
-                                                          : "memory graphics memory couldn't take; plain memory");
+                    void* const placeholder = AllocatePlain(address, size, flags, limit);
+                    if (placeholder != nullptr && address == nullptr)
+                    {
+                        PhysicalMemory::Instance().AddGraphicsPlaceholder(placeholder, size);
+                    }
+                    return placeholder;
                 }
+                ReportPartialShim(StubKind::Win32Import, "xmem", "XMemVirtualAlloc GPU-visible",
+                                  graphics == nullptr ? "no graphics memory yet; plain memory"
+                                                      : "memory graphics memory couldn't take; plain memory");
                 flags.Protection &= ~kWriteCombine;
             }
             return AllocatePlain(address, size, flags, limit);
