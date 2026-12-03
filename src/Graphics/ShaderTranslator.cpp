@@ -9,6 +9,8 @@
 
 #include "Graphics/Bitcode.h"
 #include "Graphics/DxilContainer.h"
+#include "Graphics/NativeProgram.h"
+#include "Graphics/Rdna2.h"
 
 namespace OpenEra::Graphics
 {
@@ -47,6 +49,11 @@ bool DesktopDeclarations(std::span<const std::string> declared) noexcept
     const auto bitcode = dxil == parts->end() ? std::nullopt : ProgramBitcode(dxil->Data);
     if (!bitcode)
     {
+        const auto native = ReadNativeProgram(container);
+        if (!native || !DecodeRdna2Program(native->Code))
+        {
+            return {.Dxil = {}, .Reason = "console GPU code with no DXIL beside it doesn't decode (#55)"};
+        }
         return {.Dxil = {}, .Reason = "console GPU code with no DXIL beside it isn't translated yet (#55)"};
     }
     const auto declared = DeclaredFunctions(*bitcode);

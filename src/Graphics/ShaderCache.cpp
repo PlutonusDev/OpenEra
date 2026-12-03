@@ -16,6 +16,8 @@
 #include <bcrypt.h>
 
 #include "Core/Logger.h"
+#include "Graphics/NativeProgram.h"
+#include "Graphics/Rdna2.h"
 #include "Graphics/ShaderTranslator.h"
 
 namespace OpenEra::Graphics
@@ -317,7 +319,20 @@ BakeResult BakeShaders(const ShaderCache& cache, unsigned jobs)
             }
             const auto translation = TranslateNativeShader(*container);
             const bool stored = !translation.Dxil.empty() && cache.Store(*hash, translation.Dxil);
+            const auto native = stored ? std::nullopt : ReadNativeProgram(*container);
+            const auto decoded = native ? DecodeRdna2Program(native->Code) : std::nullopt;
             const std::scoped_lock guard(lock);
+            if (decoded)
+            {
+                ++result.NativeDecoded;
+                result.NativeInstructions += decoded->size();
+                for (const auto& instruction : *decoded)
+                {
+                    const auto opcode = FindRdna2Opcode(instruction.Encoding, instruction.Opcode);
+                    ++result.NativeOpcodes[std::format("{} {}", Rdna2EncodingName(instruction.Encoding),
+                                                       opcode ? opcode->Mnemonic : std::string_view{})];
+                }
+            }
             if (stored)
             {
                 ++result.Translated;

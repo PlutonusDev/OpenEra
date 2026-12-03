@@ -32,12 +32,14 @@ add_executable(OpenEraTests
     ImageMapperTests.cpp
     ImportResolverTests.cpp
     InflateTests.cpp
+    NativeProgramTests.cpp
     LogWindowTests.cpp
     LoggerTests.cpp
     ModuleManagerTests.cpp
     PeReaderTests.cpp
     PhysicalMemoryTests.cpp
     RangeAllocatorTests.cpp
+    Rdna2Tests.cpp
     RunReportTests.cpp
     ProcessImageTests.cpp
     ShaderCacheTests.cpp

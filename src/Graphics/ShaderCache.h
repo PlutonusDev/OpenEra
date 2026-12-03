@@ -67,6 +67,9 @@ struct BakeResult // NOLINT(bugprone-exception-escape): std::map's implicit memb
     size_t Untranslated = 0;
     size_t Unreadable = 0;
     std::map<std::string, size_t> Reasons; // Why shaders weren't translated, and how many.
+    size_t NativeDecoded = 0;              // Untranslated shaders whose native code decodes.
+    size_t NativeInstructions = 0;
+    std::map<std::string, size_t> NativeOpcodes; // "VOP2 v_add_f32": instructions across those shaders.
 };
 
 // Finds native shader containers stored uncompressed in a title's files and remembers them. Returns how many
