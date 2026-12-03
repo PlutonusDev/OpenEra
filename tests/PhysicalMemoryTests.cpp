@@ -106,6 +106,16 @@ TEST_CASE("Physical pages map at several addresses, and scattered", "[memory][ph
     CHECK(Word(scatter, 0) == 0xC0DE'0001U);
     CHECK(Word(scatter, k64K) == 0xC0DE'0000U);
 
+    // Page 0 unmaps its entry, as a retail title's page-mapping queue passes it.
+    const std::array<void*, 1> second = {addresses.front()};
+    const std::array none = {uint64_t{0}};
+    REQUIRE(physical.MapScatter(second, none));
+    REQUIRE(VirtualQuery(addresses.front(), &info, sizeof(info)) == sizeof(info));
+    CHECK(info.State == MEM_RESERVE);
+    CHECK(Word(scatter, 0) == 0xC0DE'0001U);
+    REQUIRE(physical.MapScatter(second, std::span(two).first(1)));
+    CHECK(Word(scatter, k64K) == 0xC0DE'0000U);
+
     // Unmapping leaves address space again; a misaligned address or an unknown page is refused.
     REQUIRE(physical.Map(scatter, 2, {}));
     REQUIRE(VirtualQuery(scatter, &info, sizeof(info)) == sizeof(info));

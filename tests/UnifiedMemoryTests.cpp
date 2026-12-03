@@ -907,7 +907,7 @@ TEST_CASE("Graphics memory reserved and committed in separate calls is GPU-visib
     UseGraphicsMemory(nullptr);
 }
 
-TEST_CASE("Physical pages mapped into a title's own placeholder are GPU-visible", "[graphics][memory]")
+TEST_CASE("Physical pages mapped into a title's own graphics placeholder are one GPU range", "[graphics][memory]")
 {
     using OpenEra::Kernel::PhysicalMemory;
     const auto device = WarpDevice();
@@ -920,40 +920,85 @@ TEST_CASE("Physical pages mapped into a title's own placeholder are GPU-visible"
     PhysicalMemory physical;
     physical.SetGpuObserver(ObserverFor(memory));
 
-    // As a retail title does for its descriptor memory: a placeholder of its own, split, with pages mapped in.
-    constexpr uint64_t kPiece = k2M;
+    // As a retail title does for its descriptor memory: a graphics placeholder of its own, split into pieces, with
+    // pages mapped into each piece in an order of their own.
     using VirtualAlloc2Function = PVOID WINAPI(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     auto* const virtualAlloc2 = std::bit_cast<VirtualAlloc2Function*>(
         std::bit_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2")));
     REQUIRE(virtualAlloc2 != nullptr);
-    auto* const base = static_cast<uint8_t*>(virtualAlloc2(
-        GetCurrentProcess(), nullptr, 2 * kPiece, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+    constexpr uint64_t kPieces = 3;
+    constexpr uint64_t kPiecePages = 4;
+    constexpr uint64_t kPiece = kPiecePages * k64K;
+    auto* const base =
+        static_cast<uint8_t*>(virtualAlloc2(GetCurrentProcess(), nullptr, (kPieces + 1) * kPiece,
+                                            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
     REQUIRE(base != nullptr);
-    REQUIRE(VirtualFree(base, kPiece, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE);
-    std::array<uint64_t, PhysicalMemory::kClusterPages> pages{};
-    REQUIRE(physical.Allocate(pages, true) == pages.size());
-    REQUIRE(physical.Map(base, pages.size(), pages));
+    physical.AddGraphicsPlaceholder(base, (kPieces + 1) * kPiece);
+    for (uint64_t piece = 0; piece < kPieces; ++piece)
+    {
+        REQUIRE(VirtualFree(base + (piece * kPiece), kPiece, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE);
+    }
+    std::array<uint64_t, kPieces * kPiecePages> pages{};
+    REQUIRE(physical.Allocate(pages, false) == pages.size());
+
+    // A page written where it was mapped before keeps what it holds.
+    auto* const elsewhere = static_cast<uint8_t*>(physical.Reserve(k64K, k64K, false, 0));
+    REQUIRE(elsewhere != nullptr);
+    REQUIRE(physical.Map(elsewhere, 1, std::span(pages).last(1)));
+    std::memset(elsewhere, 0x4B, k64K);
+    REQUIRE(physical.Map(elsewhere, 1, {}));
+
+    // The last piece gets the first pages, the first the last.
+    for (uint64_t piece = 0; piece < kPieces; ++piece)
+    {
+        const auto run = std::span(pages).subspan((kPieces - 1 - piece) * kPiecePages, kPiecePages);
+        REQUIRE(physical.Map(base + (piece * kPiece), kPiecePages, run));
+    }
+    CHECK(base[kPiece - 1] == 0x4B);
     const auto title = std::bit_cast<uint64_t>(base);
     REQUIRE(memory.Translate(title).has_value());
+    CHECK(*memory.Translate(title + (2 * kPiece)) == *memory.Translate(title) + (2 * kPiece));
 
-    // A buffer placed there reads on the GPU what the CPU wrote.
+    // A buffer across the pieces reads on the GPU what the CPU wrote.
     ComPtr<ID3D12Resource> placed;
     uint64_t offset = 0;
-    REQUIRE(SUCCEEDED(
-        memory.CreatePlacedResource(title, Buffer(kPiece), D3D12_RESOURCE_STATE_COMMON, nullptr, placed, offset)));
-    std::memset(base + k64K - 0x80, 0x6D, 0x100);
+    REQUIRE(SUCCEEDED(memory.CreatePlacedResource(title, Buffer(kPieces * kPiece), D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  placed, offset)));
+    std::memset(base + kPiece - 0x80, 0x6D, 0x100);
+    std::memset(base + (2 * kPiece) - 0x80, 0x6D, 0x100);
     Copier copier(*device.Get());
     const auto readback = Committed(*device.Get(), D3D12_HEAP_TYPE_READBACK, 0x100, D3D12_RESOURCE_STATE_COPY_DEST);
-    copier.Copy(*readback.Get(), 0, *placed.Get(), offset + k64K - 0x80, 0x100);
-    void* seen = nullptr;
-    REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &seen)));
-    CHECK(std::ranges::all_of(std::span(static_cast<const uint8_t*>(seen), 0x100),
-                              [](uint8_t value) { return value == 0x6D; }));
-    readback->Unmap(0, nullptr);
+    for (const uint64_t at : {kPiece - 0x80, (2 * kPiece) - 0x80})
+    {
+        copier.Copy(*readback.Get(), 0, *placed.Get(), offset + at, 0x100);
+        void* seen = nullptr;
+        REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &seen)));
+        CHECK(std::ranges::all_of(std::span(static_cast<const uint8_t*>(seen), 0x100),
+                                  [](uint8_t value) { return value == 0x6D; }));
+        readback->Unmap(0, nullptr);
+    }
+    REQUIRE(memory.BufferAt(title + 0x40, (kPieces * kPiece) - 0x80).has_value());
 
+    // Pages mapped again elsewhere are the same memory.
+    REQUIRE(physical.Map(elsewhere, 1, std::span(pages).first(1)));
+    CHECK(elsewhere[0x40] == base[(2 * kPiece) + 0x40]);
+    base[(2 * kPiece) + 0x40] = 0x19;
+    CHECK(elsewhere[0x40] == 0x19);
+
+    // Once the title frees the whole placeholder, the pages keep what they hold.
     placed.Reset();
-    REQUIRE(physical.Release(base));
-    CHECK_FALSE(memory.Translate(title).has_value());
-    CHECK(VirtualFree(base + kPiece, 0, MEM_RELEASE) != FALSE);
+    for (uint64_t piece = 0; piece < kPieces; ++piece)
+    {
+        REQUIRE(physical.Release(base + (piece * kPiece)));
+    }
+    CHECK(VirtualFree(base + (kPieces * kPiece), 0, MEM_RELEASE) != FALSE);
+    REQUIRE(physical.Release(elsewhere));
+    auto* const again = static_cast<uint8_t*>(physical.Reserve(k64K, k64K, false, 0));
+    REQUIRE(again != nullptr);
+    REQUIRE(physical.Map(again, 1, std::span(pages).last(1)));
+    CHECK(again[k64K - 0x81] == 0x4B);
+    CHECK(again[k64K - 0x80] == 0x6D);
+    REQUIRE(physical.Release(again));
+    CHECK(memory.Stats().PhysicalBytes == 0);
     CHECK(physical.Free(pages));
 }
