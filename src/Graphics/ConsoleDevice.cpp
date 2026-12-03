@@ -2408,27 +2408,91 @@ DeviceGetResourceAllocationInfo2(D3D12_RESOURCE_ALLOCATION_INFO* info, void* sel
     return info;
 }
 
-// device slots 57 and 67: pipeline creations from console descriptions, (description, riid, out). Slot 67's is
-// the root signature, (address, length) pairs that include the shader's native code and metadata, two
-// addresses and a hash; slot 57's adds the GPU's register state and an input layout. Their layouts aren't
-// known well enough to make a desktop pipeline, so they fail with `out` null; a retail title then makes the
-// same pipelines through the methods that are mapped.
-template <size_t Slot>
-[[gsl::suppress("f.6")]] HRESULT STDMETHODCALLTYPE DeviceConsolePipeline(const StandIn* /*self*/, const void* /*desc*/,
-                                                                         REFIID /*riid*/, void** pipeline) noexcept
+// A piece of a console pipeline description: an address and its size in bytes.
+#pragma pack(push, 1)
+struct ConsoleBlock
 {
-    if (pipeline != nullptr)
+    uint64_t Address;
+    uint64_t Size;
+};
+static_assert(sizeof(ConsoleBlock) == 16);
+
+// One shader stage of a console pipeline: its native GPU code, already in GPU-visible memory, and the
+// metadata the console's driver reads beside it.
+struct ConsoleStage
+{
+    ConsoleBlock Code;
+    ConsoleBlock Metadata;
+};
+static_assert(sizeof(ConsoleStage) == 32);
+
+// Device slot 67's description, a compute pipeline from native code. Observed in a retail title with a
+// 28-byte header shared by many pipelines, then a 20-byte shader record and its metadata, which follow one
+// another in the title's packed shader data. The root signature may be null.
+struct ConsoleComputePipelineDesc
+{
+    void* RootSignature;
+    ConsoleBlock Header;
+    ConsoleBlock Shader;
+    ConsoleStage Stage;
+};
+static_assert(sizeof(ConsoleComputePipelineDesc) == 0x48);
+
+// Device slot 57's description, a graphics pipeline from native code: the GPU's register state (0x17c or 0x184
+// bytes observed), the input layout, then seven stage slots. A retail title fills the second slot always and
+// the first sometimes; the rest were empty.
+struct ConsoleGraphicsPipelineDesc
+{
+    void* RootSignature;
+    ConsoleBlock State;
+    ConsoleBlock InputLayout;
+    std::array<ConsoleStage, 7> Stages;
+    uint64_t Reserved;
+};
+static_assert(sizeof(ConsoleGraphicsPipelineDesc) == 0x110);
+#pragma pack(pop)
+
+bool HasCode(const ConsoleStage& stage) noexcept
+{
+    return stage.Code.Address != 0 && stage.Code.Size != 0;
+}
+
+// device slot 67: the console's compute pipeline from native code, (ConsoleComputePipelineDesc, riid, out). The
+// code is the GPU's own and carries no DXIL, so the title gets a stand-in until it can be recompiled (#55).
+HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* /*self*/,
+                                                            const ConsoleComputePipelineDesc* desc, REFIID riid,
+                                                            void** pipeline) noexcept
+{
+    constexpr std::string_view kMethod = "device::CreateNativeComputePipeline";
+    if (desc == nullptr || !HasCode(desc->Stage))
     {
-        *pipeline = nullptr;
+        if (pipeline != nullptr)
+        {
+            *pipeline = nullptr;
+        }
+        Record(kMethod, "no description, or no code; refused");
+        return E_INVALIDARG;
     }
-    try
+    return UntranslatedPipeline(riid, pipeline, kMethod);
+}
+
+// device slot 57: the console's graphics pipeline from native code, (ConsoleGraphicsPipelineDesc, riid, out). As
+// slot 67, the title gets a stand-in until the code can be recompiled (#55).
+HRESULT STDMETHODCALLTYPE DeviceCreateNativeGraphicsPipeline(const StandIn* /*self*/,
+                                                             const ConsoleGraphicsPipelineDesc* desc, REFIID riid,
+                                                             void** pipeline) noexcept
+{
+    constexpr std::string_view kMethod = "device::CreateNativeGraphicsPipeline";
+    if (desc == nullptr || std::ranges::none_of(desc->Stages, HasCode))
     {
-        Record(std::format("device::slot{:03}", Slot), "console pipeline description, not known yet; refused");
+        if (pipeline != nullptr)
+        {
+            *pipeline = nullptr;
+        }
+        Record(kMethod, "no description, or no stage with code; refused");
+        return E_INVALIDARG;
     }
-    catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
-    {
-    }
-    return E_NOTIMPL;
+    return UntranslatedPipeline(riid, pipeline, kMethod);
 }
 
 // device slot 29: CreatePlacedResource (desktop slot). Observed as (memory-heap stand-in, 0, buffer
@@ -3858,8 +3922,8 @@ Vtable MakeVtable(Kind kind) noexcept
         table.at(74) = AsSlot(&DeviceRegisterPagePool);
         table.at(75) = AsSlot(&DeviceUnregisterPagePool);
         table.at(108) = AsSlot(&DeviceGetResourceAllocationInfo2);
-        table.at(57) = AsSlot(&DeviceConsolePipeline<57>);
-        table.at(67) = AsSlot(&DeviceConsolePipeline<67>);
+        table.at(57) = AsSlot(&DeviceCreateNativeGraphicsPipeline);
+        table.at(67) = AsSlot(&DeviceCreateNativeComputePipeline);
         table.at(62) = AsSlot(&DeviceCreateComputePipelineStateConsole);
         table.at(7) = AsSlot(&DeviceGetNodeCount);
         table.at(21) = AsSlot(&DeviceCreateDepthStencilView);
