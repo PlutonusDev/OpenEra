@@ -5,8 +5,10 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -19,6 +21,7 @@
 #include "Graphics/AdapterSelection.h"
 #include "Graphics/DeviceDiagnostics.h"
 #include "Graphics/DxgiFactory.h"
+#include "Graphics/DxilContainer.h"
 #include "Graphics/GraphicsShims.h"
 #include "Graphics/UnifiedMemory.h"
 #include "Kernel/MemoryShims.h"
@@ -575,6 +578,47 @@ TEST_CASE("Console footprints and pipeline streams forward to the desktop", "[gr
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
 
+namespace
+{
+// A root signature container as the console's compiler leaves it: `flags` in its RTS0 part's flags (offset 20).
+std::vector<std::byte> ConsoleRootSignature(uint32_t flags)
+{
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{
+        .Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
+        .Desc_1_1 = {.NumParameters = 0,
+                     .pParameters = nullptr,
+                     .NumStaticSamplers = 0,
+                     .pStaticSamplers = nullptr,
+                     .Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}};
+    ComPtr<ID3DBlob> blob;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&desc, &blob, nullptr)))
+    {
+        return {};
+    }
+    const std::span<const std::byte> container(static_cast<const std::byte*>(blob->GetBufferPointer()),
+                                               blob->GetBufferSize());
+    auto parts = OpenEra::Graphics::ReadContainer(container);
+    if (!parts)
+    {
+        return {};
+    }
+    std::vector<std::byte> signature;
+    for (auto& part : *parts)
+    {
+        if (part.FourCc == OpenEra::Graphics::FourCc('R', 'T', 'S', '0') && part.Data.size() >= 24)
+        {
+            signature.assign(part.Data.begin(), part.Data.end());
+            uint32_t value = 0;
+            std::memcpy(&value, std::span(signature).subspan(20).data(), sizeof(value));
+            value |= flags;
+            std::memcpy(std::span(signature).subspan(20).data(), &value, sizeof(value));
+            part.Data = signature;
+        }
+    }
+    return OpenEra::Graphics::WriteContainer(*parts);
+}
+} // namespace
+
 TEST_CASE("d3d12_xs configures virtual memory and serializes root signatures", "[graphics][console]")
 {
     OpenEra::Core::Logger log;
@@ -618,6 +662,30 @@ TEST_CASE("d3d12_xs configures virtual memory and serializes root signatures", "
     CHECK(consoleBlob);
     CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
                             "D3D12SerializeVersionedRootSignature flags 0x3000000") == 1);
+
+    // Deserializers go to the desktop exports, which read console-only flags back as they are.
+    using Deserialize = HRESULT WINAPI(LPCVOID, SIZE_T, REFIID, void**);
+    auto* const deserialize = Shim<Deserialize>(shims, "d3d12_xs.dll", "D3D12CreateRootSignatureDeserializer");
+    auto* const versioned = Shim<Deserialize>(shims, "d3d12_xs.dll", "D3D12CreateVersionedRootSignatureDeserializer");
+    REQUIRE(deserialize != nullptr);
+    REQUIRE(versioned != nullptr);
+    ComPtr<ID3D12RootSignatureDeserializer> reader;
+    REQUIRE(deserialize(blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&reader)) == S_OK);
+    CHECK(reader->GetRootSignatureDesc()->Flags == D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+
+    const std::vector<std::byte> consoleContainer = ConsoleRootSignature(0x0100'0000);
+    REQUIRE_FALSE(consoleContainer.empty());
+    ComPtr<ID3D12VersionedRootSignatureDeserializer> versionedReader;
+    REQUIRE(versioned(consoleContainer.data(), consoleContainer.size(), IID_PPV_ARGS(&versionedReader)) == S_OK);
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* read = nullptr;
+    REQUIRE(versionedReader->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &read) == S_OK);
+    CHECK((static_cast<uint32_t>(read->Desc_1_1.Flags) & 0xFF00'0000) == 0x0100'0000);
+
+    ComPtr<ID3D12RootSignatureDeserializer> refused;
+    const std::array<std::byte, 4> garbage{};
+    CHECK(FAILED(deserialize(garbage.data(), garbage.size(), IID_PPV_ARGS(&refused))));
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "D3D12CreateRootSignatureDeserializer") == 1);
 }
 
 TEST_CASE("Console device set-up: queues, custom heap properties and IDXGIDevice", "[graphics][console]")
@@ -761,6 +829,32 @@ TEST_CASE("Console descriptor heaps start in the title's memory", "[graphics][co
         void STDMETHODCALLTYPE(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
     FromShimProc<CreateView>(slot(device, 20))(device, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{start + increment});
     CHECK(std::ranges::all_of(Descriptors().Block, [](std::byte value) { return value == std::byte{0}; }));
+
+    // The increments the title asks for are recorded, and a handle between them means it assumed its own.
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::GetDescriptorHandleIncrementSize type 2") == 1);
+    using CopySimple = void STDMETHODCALLTYPE(void*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                              D3D12_DESCRIPTOR_HEAP_TYPE);
+    FromShimProc<CopySimple>(slot(device, 24))(device, 0, D3D12_CPU_DESCRIPTOR_HANDLE{start + increment},
+                                               D3D12_CPU_DESCRIPTOR_HANDLE{start}, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll", "device::CopyDescriptorsSimple") ==
+          0);
+    FromShimProc<CopySimple>(slot(device, 24))(device, 0, D3D12_CPU_DESCRIPTOR_HANDLE{start + 1},
+                                               D3D12_CPU_DESCRIPTOR_HANDLE{start}, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll", "device::CopyDescriptorsSimple") ==
+          1);
+
+    // device 16: a console root signature is created without its console-only flags.
+    const std::vector<std::byte> signature = ConsoleRootSignature(0x0300'0000);
+    REQUIRE_FALSE(signature.empty());
+    using CreateSignature = HRESULT STDMETHODCALLTYPE(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    void* rootSignature = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    CHECK(FromShimProc<CreateSignature>(slot(device, 16))(device, 0, signature.data(), signature.size(),
+                                                          __uuidof(ID3D12RootSignature), &rootSignature) == S_OK);
+    REQUIRE(rootSignature != nullptr);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::CreateRootSignature flags 0x3000000") == 1);
+    CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(rootSignature, 2))(rootSignature) == 0);
 
     // Releasing the heap hands the memory back.
     CHECK(FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(slot(heap, 2))(heap) == 0);
