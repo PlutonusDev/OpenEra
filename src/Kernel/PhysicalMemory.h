@@ -77,9 +77,10 @@ public:
     // Whether `address` is in a reservation.
     [[nodiscard]] bool Owns(const void* address) const;
     // Maps `count` entries from `address`: entry i gets the page run starting at pages[i] (an entry of
-    // a 2 MiB reservation takes kClusterPages consecutive pages). Empty `pages` unmaps them instead.
+    // a 2 MiB reservation takes kClusterPages consecutive pages). Empty `pages` unmaps them instead, and a
+    // page number of 0 (never a page's) unmaps its entry.
     bool Map(void* address, uint64_t count, std::span<const uint64_t> pages);
-    // Maps pages[i] at addresses[i], each the start of an entry of some reservation.
+    // Maps pages[i] at addresses[i], each the start of an entry of some reservation; 0 unmaps it.
     bool MapScatter(std::span<void* const> addresses, std::span<const uint64_t> pages);
     // VirtualFree(MEM_RELEASE) of a reservation: unmaps what's mapped and frees the address space.
     bool Release(void* reservation);

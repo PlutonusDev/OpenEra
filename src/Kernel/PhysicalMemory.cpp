@@ -737,7 +737,8 @@ bool PhysicalMemory::Map(void* address, uint64_t count, std::span<const uint64_t
     for (uint64_t index = 0; index < count; ++index)
     {
         UnmapEntry(*region, first + index);
-        if (!pages.empty() && !MapEntry(*region, first + index, pages.subspan(index).front()))
+        if (!pages.empty() && pages.subspan(index).front() != 0 &&
+            !MapEntry(*region, first + index, pages.subspan(index).front()))
         {
             return false;
         }
@@ -764,7 +765,7 @@ bool PhysicalMemory::MapScatter(std::span<void* const> addresses, std::span<cons
         }
         const uint64_t entry = (at - region->Base) / region->EntryBytes;
         UnmapEntry(*region, entry);
-        if (!MapEntry(*region, entry, pages.subspan(index).front()))
+        if (pages.subspan(index).front() != 0 && !MapEntry(*region, entry, pages.subspan(index).front()))
         {
             return false;
         }
