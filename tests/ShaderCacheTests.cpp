@@ -83,7 +83,7 @@ TEST_CASE("Native console shaders are told from desktop ones", "[graphics][shade
     CHECK_FALSE(IsNativeShader(desktop));
     CHECK_FALSE(IsNativeShader(Bytes("DXBC")));
     CHECK_FALSE(IsNativeShader({}));
-    // Translating isn't written yet (#55): every shader comes back with the reason.
+    // With no DXIL beside its native code, a shader isn't translated yet (#55) and comes back with the reason.
     const auto translation = TranslateNativeShader(NativeContainer());
     CHECK(translation.Dxil.empty());
     CHECK(translation.Reason.find("#55") != std::string::npos);

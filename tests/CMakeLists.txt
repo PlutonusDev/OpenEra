@@ -21,6 +21,7 @@ add_executable(OpenEraTests
     CpuEmulationTests.cpp
     CrashReportingTests.cpp
     CrtFileTests.cpp
+    DxilContainerTests.cpp
     ExceptionTests.cpp
     FileMemoryShimTests.cpp
     GameConfigTests.cpp

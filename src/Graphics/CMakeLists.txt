@@ -1,10 +1,14 @@
 add_library(OpenEraGraphics STATIC
     AdapterSelection.h
     AdapterSelection.cpp
+    Bitcode.h
+    Bitcode.cpp
     DeviceDiagnostics.h
     DeviceDiagnostics.cpp
     DxgiFactory.h
     DxgiFactory.cpp
+    DxilContainer.h
+    DxilContainer.cpp
     GraphicsShims.h
     GraphicsShims.cpp
     ConsoleDevice.h
