@@ -75,3 +75,20 @@ TEST_CASE("A CLZERO loop is run in one go", "[kernel][cpu]")
     CHECK(Zero(lines, 64, 192));
     CHECK(Untouched(lines, 192, 256));
 }
+
+TEST_CASE("MONITORX and MWAITX only move past themselves", "[kernel][cpu]")
+{
+    for (const uint8_t last : {uint8_t{0xFA}, uint8_t{0xFB}})
+    {
+        const std::array<uint8_t, 4> code{0x0F, 0x01, last, 0x90};
+        std::array<uint64_t, 16> registers{};
+        registers.at(kRax) = 0x1234;
+        const auto before = registers;
+        uint64_t rip = 0x1000;
+        uint64_t flags = 0x246;
+        REQUIRE(EmulateInstruction(code, registers, rip, flags));
+        CHECK(rip == 0x1003);
+        CHECK(flags == 0x246);
+        CHECK(registers == before);
+    }
+}

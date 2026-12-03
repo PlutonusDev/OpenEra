@@ -109,7 +109,17 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* exception) noexcept
                                                     uint64_t& rip, uint64_t& flags) noexcept
 {
     constexpr std::array<uint8_t, 3> kClzero{0x0F, 0x01, 0xFC};
-    if (code.size() < kClzero.size() || !std::equal(kClzero.begin(), kClzero.end(), code.begin()))
+    constexpr std::array<uint8_t, 3> kMonitorx{0x0F, 0x01, 0xFA};
+    constexpr std::array<uint8_t, 3> kMwaitx{0x0F, 0x01, 0xFB};
+    const auto is = [code](const std::array<uint8_t, 3>& bytes) noexcept
+    { return code.size() >= bytes.size() && std::equal(bytes.begin(), bytes.end(), code.begin()); };
+    if (is(kMonitorx) || is(kMwaitx))
+    {
+        // A wait that may end at any time anyway: the loop around it checks again.
+        rip += kMonitorx.size();
+        return true;
+    }
+    if (!is(kClzero))
     {
         return false;
     }
