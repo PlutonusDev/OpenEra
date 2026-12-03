@@ -75,7 +75,7 @@ OpenEra is in **early development**. No commercial titles run yet.
 | Run an unpacked title folder | `App` | ✅ Done | `openera run` reads `MicrosoftGame.config` and starts the title. |
 | Console system modules | `Kernel` | 🟡 In progress | Shim framework and unimplemented-call registry in place; module mapping and API shims next. |
 | Direct3D 12.x translation | `Graphics` | 🟡 In progress | Desktop DXGI / Direct3D 12 run natively on the NVIDIA or AMD GPU (`--gpu` to choose). D3D12.x COM wrappers, command list translation and presentation next. |
-| Shader recompiler | `Graphics` | ⚪ Planned | RDNA2 shader code to DXIL. |
+| Shader recompiler | `Graphics` | 🟡 In progress | RDNA2 shader code to DXIL, through HLSL and the DirectX Shader Compiler. Shaders don't read memory or textures yet. |
 | Storage | `Kernel` | 🟡 In progress | Copy-on-write layer over the title folder: the title's writes go to a per-title overlay, so its folder is never modified. Console path redirection and DirectStorage next. |
 | Controller input | `Input` | ⚪ Planned | GameInput gamepad mapping. |
 | Audio subsystem | `Audio` | ⚪ Planned | XMA2 decoding and audio endpoint mapping. |
@@ -137,13 +137,13 @@ The log names each start-up step as it begins: TLS callbacks, `DllMain` calls an
 
 #### Shaders
 
-Series X|S titles ship their shaders as native console GPU code, which no desktop driver takes. OpenEra never hands that code to the driver, on any GPU. It uses DXIL translated from it and kept per title in `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders`, keyed by each shader's SHA-256. Until a shader is translated, the work that uses it is skipped. Translating console GPU code is [#55](https://github.com/PlutonusDev/OpenEra/issues/55), so for now every shader is still skipped.
+Series X|S titles ship their shaders as native console GPU code, which no desktop driver takes. OpenEra never hands that code to the driver, on any GPU. It uses DXIL translated from it and kept per title in `%LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders`, keyed by each shader's SHA-256. Until a shader is translated, the work that uses it is skipped. Console GPU code is recompiled to HLSL and compiled with the DirectX Shader Compiler (`dxcompiler.dll` and `dxil.dll`, shipped beside `openera.exe`). Recompiled shaders don't yet read memory, constants or textures ([#218](https://github.com/PlutonusDev/OpenEra/issues/218), [#219](https://github.com/PlutonusDev/OpenEra/issues/219)): those instructions do nothing, are listed in the run's stub summary, and a pixel shader that has any draws magenta.
 
 - **`--shaders runtime`** (the default): uses what's translated, and translates the rest as the title creates its pipelines, keeping the results for next time.
 - **`--shaders cache`:** uses only what's already translated, so nothing is translated while the title runs.
 - **`--shaders off`:** translates and uses nothing.
 
-`openera bake <title folder>` translates ahead of time, on one thread per processor (`--jobs <n>` to change that). It works through the shaders earlier runs of the title met. `--scan` also looks through the title's files for shaders stored uncompressed; shaders in compressed archives are only met by running the title.
+`openera bake <title folder>` translates ahead of time, largest shaders first, on one thread per processor as far as free memory allows (about 1 GiB each; `--jobs <n>` to choose). It works through the shaders earlier runs of the title met. `--scan` also looks through the title's files for shaders stored uncompressed; shaders in compressed archives are only met by running the title.
 
 #### Settings
 

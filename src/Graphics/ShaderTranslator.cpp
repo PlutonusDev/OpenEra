@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,6 +12,8 @@
 #include "Graphics/DxilContainer.h"
 #include "Graphics/NativeProgram.h"
 #include "Graphics/Rdna2.h"
+#include "Graphics/Rdna2Translator.h"
+#include "Graphics/ShaderCompiler.h"
 
 namespace OpenEra::Graphics
 {
@@ -28,12 +31,84 @@ std::optional<uint32_t> ReadWord(std::span<const std::byte> bytes, size_t offset
 }
 
 // The only functions a module handed to a desktop driver may declare: DXIL operations. Console intrinsics
-// ("xbox.*") and bare LLVM intrinsics are left to the translator (#55).
+// ("xbox.*") and bare LLVM intrinsics aren't: shaders using them are recompiled from their native code.
 constexpr std::string_view kDxilOperation = "dx.op.";
 
 bool DesktopDeclarations(std::span<const std::string> declared) noexcept
 {
     return std::ranges::all_of(declared, [](const std::string& name) { return name.starts_with(kDxilOperation); });
+}
+
+// The compiler's first error, without its place in the translation, so failures group by kind.
+std::string FirstError(std::string_view errors)
+{
+    std::string_view line = errors.substr(0, errors.find('\n'));
+    if (const auto at = line.find("error: "); at != std::string_view::npos)
+    {
+        line.remove_prefix(at + 7);
+    }
+    return std::string(line);
+}
+
+ShaderTranslation Failure(std::string reason) noexcept
+{
+    return {.Dxil = {}, .Reason = std::move(reason), .Detail = {}, .Unsupported = {}};
+}
+
+// Native code recompiled: RDNA2 to HLSL, then DXIL.
+ShaderTranslation FromNativeCode(std::span<const std::byte> container)
+{
+    const auto native = ReadNativeProgram(container);
+    if (!native || !DecodeRdna2Program(native->Code))
+    {
+        return Failure("console GPU code with no DXIL beside it doesn't decode");
+    }
+    // The program header's shader kind.
+    constexpr uint32_t kPixel = 0;
+    constexpr uint32_t kVertex = 1;
+    constexpr uint32_t kCompute = 5;
+    Rdna2TranslateOptions options;
+    switch (native->ProgramVersion >> 16)
+    {
+    case kPixel:
+        options.Stage = ShaderStage::Pixel;
+        break;
+    case kVertex:
+        options.Stage = ShaderStage::Vertex;
+        break;
+    case kCompute:
+        options.Stage = ShaderStage::Compute;
+        options.ThreadGroup = native->ThreadGroup;
+        if (std::ranges::any_of(options.ThreadGroup, [](uint32_t size) noexcept { return size == 0; }))
+        {
+            return Failure("the compute shader's thread group size can't be read");
+        }
+        break;
+    default:
+        return Failure(
+            std::format("console GPU code of shader kind {} isn't translated (#220)", native->ProgramVersion >> 16));
+    }
+    auto hlsl = TranslateRdna2(native->Code, options);
+    if (!hlsl)
+    {
+        return Failure("console GPU code with no DXIL beside it doesn't decode");
+    }
+    auto compiled = CompileHlsl(hlsl->Source, hlsl->Profile);
+    if (compiled.Dxil.empty())
+    {
+        return {.Dxil = {},
+                .Reason = ShaderCompilerAvailable() ? "its translation doesn't compile"
+                                                    : "the DirectX Shader Compiler isn't installed beside OpenEra",
+                .Detail = FirstError(compiled.Errors),
+                .Unsupported = std::move(hlsl->Unsupported)};
+    }
+    // Written again with its digest, so it loads whether or not dxil.dll signed it.
+    const auto parts = ReadContainer(compiled.Dxil);
+    if (!parts)
+    {
+        return Failure("its translation doesn't compile");
+    }
+    return {.Dxil = WriteContainer(*parts), .Reason = {}, .Detail = {}, .Unsupported = std::move(hlsl->Unsupported)};
 }
 
 // A desktop container from the DXIL a native shader carries beside its native code: the program header and
@@ -43,27 +118,27 @@ bool DesktopDeclarations(std::span<const std::string> declared) noexcept
     auto parts = ReadContainer(container);
     if (!parts)
     {
-        return {.Dxil = {}, .Reason = "the container can't be read"};
+        return Failure("the container can't be read");
     }
     const auto dxil = std::ranges::find(*parts, kDxilPart, &ContainerPart::FourCc);
     const auto bitcode = dxil == parts->end() ? std::nullopt : ProgramBitcode(dxil->Data);
     if (!bitcode)
     {
-        const auto native = ReadNativeProgram(container);
-        if (!native || !DecodeRdna2Program(native->Code))
-        {
-            return {.Dxil = {}, .Reason = "console GPU code with no DXIL beside it doesn't decode (#55)"};
-        }
-        return {.Dxil = {}, .Reason = "console GPU code with no DXIL beside it isn't translated yet (#55)"};
+        return FromNativeCode(container);
     }
     const auto declared = DeclaredFunctions(*bitcode);
     if (!declared)
     {
-        return {.Dxil = {}, .Reason = "the DXIL beside its console GPU code can't be read"};
+        return Failure("the DXIL beside its console GPU code can't be read");
     }
     if (!DesktopDeclarations(*declared))
     {
-        return {.Dxil = {}, .Reason = "the DXIL beside its console GPU code uses console intrinsics (#55)"};
+        // Desktop drivers refuse it; the native code beside it is recompiled instead, if it carries any.
+        if (!ReadNativeProgram(container))
+        {
+            return Failure("the DXIL beside its console GPU code uses console intrinsics, and there's no native code");
+        }
+        return FromNativeCode(container);
     }
     ProgramHeader header{};
     std::memcpy(&header, dxil->Data.data(), sizeof(header));
@@ -75,7 +150,7 @@ bool DesktopDeclarations(std::span<const std::string> declared) noexcept
     std::memcpy(program.data(), &header, sizeof(header));
     std::ranges::copy(*bitcode, program.begin() + sizeof(ProgramHeader));
     dxil->Data = program;
-    return {.Dxil = WriteContainer(*parts), .Reason = {}};
+    return {.Dxil = WriteContainer(*parts), .Reason = {}, .Detail = {}, .Unsupported = {}};
 }
 } // namespace
 
@@ -113,7 +188,7 @@ ShaderTranslation TranslateNativeShader(std::span<const std::byte> container)
 {
     if (!IsNativeShader(container))
     {
-        return {.Dxil = {}, .Reason = "not a native console shader"};
+        return Failure("not a native console shader");
     }
     return FromCarriedDxil(container);
 }

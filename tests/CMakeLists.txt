@@ -32,6 +32,7 @@ add_executable(OpenEraTests
     ImageMapperTests.cpp
     ImportResolverTests.cpp
     InflateTests.cpp
+    NativeShaderRenderTests.cpp
     NativeProgramTests.cpp
     LogWindowTests.cpp
     LoggerTests.cpp
@@ -39,6 +40,7 @@ add_executable(OpenEraTests
     PeReaderTests.cpp
     PhysicalMemoryTests.cpp
     RangeAllocatorTests.cpp
+    Rdna2TranslatorTests.cpp
     Rdna2Tests.cpp
     RunReportTests.cpp
     ProcessImageTests.cpp
@@ -75,6 +77,7 @@ set_target_properties(OpenEraAssertHelper PROPERTIES OUTPUT_NAME AssertHelper)
 target_link_libraries(OpenEraAssertHelper PRIVATE OpenEra::Core OpenEra::CompileOptions)
 
 add_dependencies(OpenEraTests OpenEraFixtures OpenEraTlsSlot OpenEraAssertHelper openera)
+openera_copy_shader_compiler(OpenEraTests)
 target_compile_definitions(OpenEraTests PRIVATE
     OPENERA_FIXTURE_DIR="${OPENERA_FIXTURE_DIR}"
     OPENERA_TLS_SLOT="$<TARGET_FILE:OpenEraTlsSlot>"

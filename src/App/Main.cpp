@@ -113,7 +113,7 @@ Options:
 Baking translates the console shaders runs of the title have met, and with --scan any
 stored uncompressed in its files, into %LOCALAPPDATA%\OpenEra\Titles\<identity>\Shaders.
 Runs then use them; shaders still untranslated are skipped. --jobs sets how many threads
-translate (default: one per processor).
+translate (default: one per processor, as far as free memory allows).
 )";
 
 struct CommandLine
@@ -125,7 +125,7 @@ struct CommandLine
     std::vector<std::wstring> TitleArguments; // After --, for the title's own command line.
     bool Start = true;
     bool Scan = false; // bake: also look through the title's files.
-    unsigned Jobs = 0; // bake: translating threads (0: one per processor).
+    unsigned Jobs = 0; // bake: translating threads (0: one per processor, as memory allows).
 };
 
 std::string Narrow(const std::wstring& text)
@@ -451,6 +451,13 @@ int Bake(const CommandLine& line, const std::optional<std::string>& identity, Lo
         WriteOpcodeReport(report, result.NativeOpcodes);
         logger.Info("Bake: native code of {} untranslated shaders is {} instructions using {} opcodes, counted in {}",
                     result.NativeDecoded, result.NativeInstructions, result.NativeOpcodes.size(), report.string());
+    }
+    if (!result.Unsupported.empty())
+    {
+        const auto report = cache.Directory() / "UnsupportedInstructions.txt";
+        WriteOpcodeReport(report, result.Unsupported);
+        logger.Info("Bake: {} instructions have no translation yet; the shaders using each are counted in {}",
+                    result.Unsupported.size(), report.string());
     }
     if (result.Shaders == 0)
     {

@@ -2004,8 +2004,8 @@ bool ResolveShader(D3D12_SHADER_BYTECODE& shader, std::vector<std::vector<std::b
     }
 }
 
-// Gives the title a pipeline stand-in with no desktop pipeline, for one made from native console shaders: they
-// aren't translated to DXIL yet (#55). Lists skip the work recorded with it.
+// Gives the title a pipeline stand-in with no desktop pipeline, for one made from native console shaders that
+// have no DXIL translation. Lists skip the work recorded with it.
 HRESULT UntranslatedPipeline(REFIID riid, void** pipeline, std::string_view method) noexcept
 {
     if (pipeline == nullptr)
@@ -2020,7 +2020,7 @@ HRESULT UntranslatedPipeline(REFIID riid, void** pipeline, std::string_view meth
             Record(std::format("{} {}", method, FormatGuid(riid)), "asked for a console-only interface ID");
         }
         Record(std::format("{} native shaders", method),
-               "console GPU code, not translated to DXIL yet (#55); work using the pipeline is skipped");
+               "console GPU code with no DXIL translation; work using the pipeline is skipped");
         *pipeline = Wrap(Kind::PipelineState, nullptr);
         return S_OK;
     }
@@ -2068,7 +2068,7 @@ bool SkipsWork(const StandIn* list, std::string_view method) noexcept
     }
     try
     {
-        Record(std::format("{} with native shaders", method), "skipped; the pipeline isn't translated yet (#55)");
+        Record(std::format("{} with native shaders", method), "skipped; the pipeline's shaders aren't translated");
     }
     catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
     {
@@ -2458,7 +2458,7 @@ bool HasCode(const ConsoleStage& stage) noexcept
 }
 
 // device slot 67: the console's compute pipeline from native code, (ConsoleComputePipelineDesc, riid, out). The
-// code is the GPU's own and carries no DXIL, so the title gets a stand-in until it can be recompiled (#55).
+// code is the GPU's own and carries no DXIL, so the title gets a stand-in until it can be recompiled (#221).
 HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* /*self*/,
                                                             const ConsoleComputePipelineDesc* desc, REFIID riid,
                                                             void** pipeline) noexcept
@@ -2477,7 +2477,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* /*sel
 }
 
 // device slot 57: the console's graphics pipeline from native code, (ConsoleGraphicsPipelineDesc, riid, out). As
-// slot 67, the title gets a stand-in until the code can be recompiled (#55).
+// slot 67, the title gets a stand-in until the code can be recompiled (#221).
 HRESULT STDMETHODCALLTYPE DeviceCreateNativeGraphicsPipeline(const StandIn* /*self*/,
                                                              const ConsoleGraphicsPipelineDesc* desc, REFIID riid,
                                                              void** pipeline) noexcept
@@ -4441,6 +4441,8 @@ bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* s
 {
     Stubs().store(stubs);
     UnifiedMemory::Instance().SetDeviceFactory(&CreateDesktopDevice);
+    SetUnsupportedInstructionHandler([](std::string_view mnemonic) noexcept
+                                     { Record("shader instruction", mnemonic); });
     return module.Export("D3D12XboxCreateDevice", Kernel::ToShimProc(&D3D12XboxCreateDeviceShim)) &&
            module.Export("D3D12ConfigureVirtualMemoryX", Kernel::ToShimProc(&D3D12ConfigureVirtualMemoryXShim)) &&
            module.Export("D3D12SerializeVersionedRootSignature",

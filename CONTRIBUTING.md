@@ -178,7 +178,7 @@ Releases come from the `release` branch. [The release workflow](.github/workflow
 
 1. It works out the version (below).
 2. It builds and tests a Release configuration with MSVC and Clang-CL.
-3. It packages `openera.exe`, `OpenEraTlsSlot.dll` and the changelog as `OpenEra-<version>-win-x64.zip`, with a SHA-256 checksum.
+3. It packages `openera.exe`, `OpenEraTlsSlot.dll`, the Windows SDK's `dxcompiler.dll` and `dxil.dll` (which compile translated shaders) and the changelog as `OpenEra-<version>-win-x64.zip`, with a SHA-256 checksum.
 4. It publishes them as a GitHub release tagged `v<version>`. 0.x versions are marked as pre-releases.
 
 **Version**, the first rule that applies:

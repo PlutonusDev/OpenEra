@@ -16,6 +16,10 @@ add_library(OpenEraGraphics STATIC
     Rdna2.h
     Rdna2.cpp
     Rdna2Opcodes.inc
+    Rdna2Translator.h
+    Rdna2Translator.cpp
+    ShaderCompiler.h
+    ShaderCompiler.cpp
     ConsoleDevice.h
     ConsoleDevice.cpp
     ShaderCache.h
@@ -42,3 +46,22 @@ target_link_libraries(OpenEraGraphics
         bcrypt
         dxgi
         d3d12)
+
+# The DirectX Shader Compiler translated console shaders are compiled with: dxcompiler.dll, and dxil.dll to
+# sign its output. Both are redistributable files of the Windows SDK, copied beside the targets that need them.
+find_file(OPENERA_DXCOMPILER dxcompiler.dll
+    PATHS "$ENV{WindowsSdkDir}/Redist/D3D/x64" "C:/Program Files (x86)/Windows Kits/10/Redist/D3D/x64"
+    NO_DEFAULT_PATH)
+find_file(OPENERA_DXIL dxil.dll
+    PATHS "$ENV{WindowsSdkDir}/Redist/D3D/x64" "C:/Program Files (x86)/Windows Kits/10/Redist/D3D/x64"
+    NO_DEFAULT_PATH)
+if(NOT OPENERA_DXCOMPILER OR NOT OPENERA_DXIL)
+    message(WARNING "The Windows SDK's dxcompiler.dll and dxil.dll weren't found: console shaders won't be translated.")
+endif()
+
+function(openera_copy_shader_compiler target)
+    foreach(file IN ITEMS ${OPENERA_DXCOMPILER} ${OPENERA_DXIL})
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${file}" $<TARGET_FILE_DIR:${target}>)
+    endforeach()
+endfunction()
