@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -363,6 +364,31 @@ private:
     uint64_t m_used = 0;
 };
 
+// What a draw's desktop graphics pipeline must match: the bound targets' formats and the topology type.
+struct DrawTargets
+{
+    std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> Formats{};
+    UINT Count = 0;
+    DXGI_FORMAT Depth = DXGI_FORMAT_UNKNOWN;
+    UINT Samples = 1;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE Topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+
+    bool operator==(const DrawTargets&) const = default;
+};
+
+// A graphics pipeline made from native code (device slot 57): its recompiled shaders, and the desktop pipelines
+// made from them as lists draw, one per DrawTargets. Its description has no target formats, so it can't be
+// made sooner.
+struct NativeGraphics
+{
+    ComPtr<ID3D12Device> Device;
+    ComPtr<ID3D12RootSignature> RootSignature;
+    std::vector<std::byte> Vertex;
+    std::vector<std::byte> Pixel; // Empty without a pixel shader.
+    std::mutex Lock;
+    std::vector<std::pair<DrawTargets, ComPtr<ID3D12PipelineState>>> Made; // Null where the desktop refused.
+};
+
 // Lists: what draws and dispatches with recompiled shaders need, as the title last set it.
 struct ListBindings
 {
@@ -375,6 +401,9 @@ struct ListBindings
     std::shared_ptr<const std::wstring> Label;        // The pipeline's.
     std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> Views; // ShaderMemory's views in the bound view heap.
     UserDataPool* Pool = nullptr;                     // The list's allocator's.
+    DrawTargets Targets;
+    std::shared_ptr<NativeGraphics> Native; // The pipeline set, if it's one.
+    ID3D12PipelineState* Applied = nullptr; // Native's desktop pipeline last set on the list.
 };
 
 struct StandIn
@@ -415,6 +444,8 @@ struct StandIn
     std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> ViewTableGpu;
     // Pipelines with recompiled shaders: the user data they read.
     std::shared_ptr<const PipelineUserData> UserData;
+    // Pipelines made from native graphics code: their desktop pipelines, made as lists draw.
+    std::shared_ptr<NativeGraphics> Native;
     // Pipelines: each stage and the start of its shader's hash, to mark their work for DRED.
     std::shared_ptr<const std::wstring> Label;
     // Lists: made on first use. Allocators: made when a list first needs it.
@@ -505,19 +536,28 @@ public:
         return views;
     }
 
-    void Set(D3D12_CPU_DESCRIPTOR_HANDLE view, ID3D12Resource* resource) noexcept
+    // `format` is the view's; unknown takes the resource's.
+    void Set(D3D12_CPU_DESCRIPTOR_HANDLE view, ID3D12Resource* resource, DXGI_FORMAT format) noexcept
     {
         try
         {
+            UINT samples = 1;
+            if (resource != nullptr)
+            {
+                const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+                samples = desc.SampleDesc.Count;
+                format = format == DXGI_FORMAT_UNKNOWN ? desc.Format : format;
+            }
             const std::scoped_lock lock(m_lock);
             const auto at = std::ranges::lower_bound(m_targets, view.ptr, {}, &Target::View);
+            const Target target{.View = view.ptr, .Resource = resource, .Format = format, .Samples = samples};
             if (at != m_targets.end() && at->View == view.ptr)
             {
-                at->Resource = resource;
+                *at = target;
             }
             else
             {
-                m_targets.insert(at, Target{.View = view.ptr, .Resource = resource});
+                m_targets.insert(at, target);
             }
         }
         catch (...) // NOLINT(bugprone-empty-catch): its clears go without a transition.
@@ -532,11 +572,25 @@ public:
         return at != m_targets.end() && at->View == view.ptr ? at->Resource : nullptr;
     }
 
+    // The view's format and sample count; unknown and 1 for a view not made here.
+    std::pair<DXGI_FORMAT, UINT> Format(D3D12_CPU_DESCRIPTOR_HANDLE view) noexcept
+    {
+        const std::scoped_lock lock(m_lock);
+        const auto at = std::ranges::lower_bound(m_targets, view.ptr, {}, &Target::View);
+        if (at == m_targets.end() || at->View != view.ptr)
+        {
+            return {DXGI_FORMAT_UNKNOWN, 1};
+        }
+        return {at->Format, at->Samples};
+    }
+
 private:
     struct Target
     {
         uint64_t View = 0;
         ComPtr<ID3D12Resource> Resource;
+        DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+        UINT Samples = 1;
     };
 
     std::mutex m_lock;
@@ -854,6 +908,20 @@ std::shared_ptr<const std::wstring> LabelOf(const void* pipeline) noexcept
     return IsStandIn(pipeline) ? static_cast<const StandIn*>(pipeline)->Label : nullptr;
 }
 
+std::shared_ptr<NativeGraphics> NativeOf(const void* pipeline) noexcept
+{
+    return IsStandIn(pipeline) ? static_cast<const StandIn*>(pipeline)->Native : nullptr;
+}
+
+// A list's pipeline is set: its user data, label and, for a native graphics one, its desktop pipelines.
+void NotePipeline(ListBindings& bindings, const void* pipeline) noexcept
+{
+    bindings.Pipeline = UserDataOf(pipeline);
+    bindings.Label = LabelOf(pipeline);
+    bindings.Native = NativeOf(pipeline);
+    bindings.Applied = nullptr;
+}
+
 // A list starts over (created or reset): nothing bound, user data from `allocator`.
 void ResetBindings(const StandIn* list, void* allocator, const void* pipeline) noexcept
 {
@@ -864,8 +932,8 @@ void ResetBindings(const StandIn* list, void* allocator, const void* pipeline) n
         bindings->GraphicsMemory.reset();
         bindings->ComputeMemory.reset();
         bindings->Views.reset();
-        bindings->Pipeline = UserDataOf(pipeline);
-        bindings->Label = LabelOf(pipeline);
+        bindings->Targets = {};
+        NotePipeline(*bindings, pipeline);
         bindings->Pool = PoolOf(allocator);
     }
     if (list != nullptr && RemovalDataEnabled())
@@ -2025,7 +2093,8 @@ DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RE
             view->Format = ToDesktopFormat(view->Format);
         }
         device->CreateRenderTargetView(Unwrap<ID3D12Resource>(resource), view ? &*view : nullptr, *desktop);
-        ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource));
+        ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource),
+                                    view ? view->Format : DXGI_FORMAT_UNKNOWN);
     }
 }
 
@@ -2603,7 +2672,7 @@ bool IsUntranslated(const void* pipeline) noexcept
         return false;
     }
     const auto* const standIn = static_cast<const StandIn*>(pipeline);
-    return standIn->Type == Kind::PipelineState && standIn->Inner.Get() == nullptr;
+    return standIn->Type == Kind::PipelineState && standIn->Inner.Get() == nullptr && standIn->Native == nullptr;
 }
 
 // Whether a list's draw or dispatch is skipped for its untranslated pipeline, recording it if so.
@@ -2619,6 +2688,110 @@ bool SkipsWork(const StandIn* list, std::string_view method) noexcept
     }
     catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
     {
+    }
+    return true;
+}
+
+// A native graphics pipeline's desktop pipeline for `targets`, made the first time they're drawn to; null if the
+// desktop refuses it. Its state is the desktop's default, culling nothing: the register state in its
+// description isn't read yet.
+ID3D12PipelineState* NativePipelineFor(NativeGraphics& native, const DrawTargets& targets) noexcept
+{
+    try
+    {
+        const std::scoped_lock lock(native.Lock);
+        if (const auto made = std::ranges::find(native.Made, targets, &decltype(native.Made)::value_type::first);
+            made != native.Made.end())
+        {
+            return made->second.Get();
+        }
+        // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): its enums are set below.
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = native.RootSignature.Get();
+        desc.VS = {.pShaderBytecode = native.Vertex.data(), .BytecodeLength = native.Vertex.size()};
+        if (!native.Pixel.empty())
+        {
+            desc.PS = {.pShaderBytecode = native.Pixel.data(), .BytecodeLength = native.Pixel.size()};
+        }
+        for (D3D12_RENDER_TARGET_BLEND_DESC& blend : desc.BlendState.RenderTarget)
+        {
+            blend = {.BlendEnable = FALSE,
+                     .LogicOpEnable = FALSE,
+                     .SrcBlend = D3D12_BLEND_ONE,
+                     .DestBlend = D3D12_BLEND_ZERO,
+                     .BlendOp = D3D12_BLEND_OP_ADD,
+                     .SrcBlendAlpha = D3D12_BLEND_ONE,
+                     .DestBlendAlpha = D3D12_BLEND_ZERO,
+                     .BlendOpAlpha = D3D12_BLEND_OP_ADD,
+                     .LogicOp = D3D12_LOGIC_OP_NOOP,
+                     .RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL};
+        }
+        desc.SampleMask = UINT_MAX;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        constexpr D3D12_DEPTH_STENCILOP_DESC kKeep{.StencilFailOp = D3D12_STENCIL_OP_KEEP,
+                                                   .StencilDepthFailOp = D3D12_STENCIL_OP_KEEP,
+                                                   .StencilPassOp = D3D12_STENCIL_OP_KEEP,
+                                                   .StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS};
+        desc.DepthStencilState = {.DepthEnable = FALSE,
+                                  .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO,
+                                  .DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS,
+                                  .StencilEnable = FALSE,
+                                  .StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK,
+                                  .StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK,
+                                  .FrontFace = kKeep,
+                                  .BackFace = kKeep};
+        desc.PrimitiveTopologyType = targets.Topology;
+        desc.NumRenderTargets = targets.Count;
+        std::ranges::copy(targets.Formats, std::begin(desc.RTVFormats));
+        desc.DSVFormat = targets.Depth;
+        desc.SampleDesc = {.Count = targets.Samples, .Quality = 0};
+        ComPtr<ID3D12PipelineState> created;
+        if (const HRESULT result = native.Device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&created));
+            FAILED(result))
+        {
+            Record(std::format("device::CreateNativeGraphicsPipeline {:#x}", std::bit_cast<uint32_t>(result)),
+                   std::format("refused by the desktop device for {} targets, first {}, depth {}", targets.Count,
+                               static_cast<int>(targets.Formats.front()), static_cast<int>(targets.Depth)));
+            created.Reset();
+        }
+        native.Made.emplace_back(targets, created);
+        return created.Get();
+    }
+    catch (...)
+    {
+        return nullptr;
+    }
+}
+
+// Before a draw: for a native graphics pipeline, its desktop pipeline for the bound targets, set on the list.
+// False if there's none; the draw is then skipped.
+[[gsl::suppress("f.6")]] bool ApplyNativePipeline(const StandIn* self, ID3D12GraphicsCommandList& list,
+                                                  std::string_view method) noexcept
+{
+    ListBindings* const bindings = self == nullptr ? nullptr : self->Bindings.get();
+    if (bindings == nullptr || bindings->Native == nullptr)
+    {
+        return true;
+    }
+    ID3D12PipelineState* const made = NativePipelineFor(*bindings->Native, bindings->Targets);
+    if (made == nullptr)
+    {
+        try
+        {
+            Record(std::format("{} with a native graphics pipeline", method),
+                   "skipped; the desktop refused a pipeline for its targets");
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): recording is best effort.
+        {
+        }
+        return false;
+    }
+    if (made != bindings->Applied)
+    {
+        list.SetPipelineState(made);
+        bindings->Applied = made;
     }
     return true;
 }
@@ -2870,7 +3043,8 @@ DeviceCreateDepthStencilView(const StandIn* self, void* resource, const D3D12_DE
             view->Format = ToDesktopFormat(view->Format);
         }
         device->CreateDepthStencilView(Unwrap<ID3D12Resource>(resource), view ? &*view : nullptr, *desktop);
-        ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource));
+        ViewTargets::Instance().Set(*desktop, Unwrap<ID3D12Resource>(resource),
+                                    view ? view->Format : DXGI_FORMAT_UNKNOWN);
     }
 }
 
@@ -3129,15 +3303,34 @@ HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* self,
     }
 }
 
-// device slot 57: the console's graphics pipeline from native code, (ConsoleGraphicsPipelineDesc, riid, out). The
-// title gets a stand-in: its desktop pipeline needs the render target formats bound when it draws, and its state
-// read from the register values (#221).
-HRESULT STDMETHODCALLTYPE DeviceCreateNativeGraphicsPipeline(const StandIn* /*self*/,
+// A slot 57 stage's code as a bare native program of shader kind `kind`; nothing if it can't be read.
+std::optional<std::vector<std::byte>> NativeStageProgram(const ConsoleStage& stage, uint32_t kind)
+{
+    constexpr uint64_t kLargestCode = 1U << 20;
+    const auto code = TitleBytes(stage.Code, kLargestCode);
+    if (code.empty() || code.size() % sizeof(uint32_t) != 0)
+    {
+        return std::nullopt;
+    }
+    NativeProgram program{.ProgramVersion = kind << 16,
+                          .Code = std::vector<uint32_t>(code.size() / sizeof(uint32_t)),
+                          .ThreadGroup = {},
+                          .ComputeResources = 0,
+                          .UserData = {}};
+    std::memcpy(program.Code.data(), code.data(), code.size());
+    return WriteBareProgram(program);
+}
+
+// device slot 57: the console's graphics pipeline from native code, (ConsoleGraphicsPipelineDesc, riid, out). Its
+// vertex and pixel shaders are recompiled now; its desktop pipelines are made as lists draw with it, for the
+// targets they draw to (NativePipelineFor). The title gets a stand-in with no desktop pipeline if a shader
+// can't be recompiled, or it uses other stages.
+HRESULT STDMETHODCALLTYPE DeviceCreateNativeGraphicsPipeline(const StandIn* self,
                                                              const ConsoleGraphicsPipelineDesc* desc, REFIID riid,
                                                              void** pipeline) noexcept
 {
     constexpr std::string_view kMethod = "device::CreateNativeGraphicsPipeline";
-    if (desc == nullptr || std::ranges::none_of(desc->Stages, HasCode))
+    if (desc == nullptr || pipeline == nullptr || std::ranges::none_of(desc->Stages, HasCode))
     {
         if (pipeline != nullptr)
         {
@@ -3146,7 +3339,61 @@ HRESULT STDMETHODCALLTYPE DeviceCreateNativeGraphicsPipeline(const StandIn* /*se
         Record(kMethod, "no description, or no stage with code; refused");
         return E_INVALIDARG;
     }
-    return UntranslatedPipeline(riid, pipeline, kMethod);
+    auto* const device = InnerAs<ID3D12Device>(self);
+    try
+    {
+        constexpr size_t kPixelStage = 0;
+        constexpr size_t kVertexStage = 1;
+        if (device == nullptr || !HasCode(desc->Stages.at(kVertexStage)) ||
+            std::ranges::any_of(std::span(desc->Stages).subspan(kVertexStage + 1), HasCode))
+        {
+            Record(std::format("{} stages", kMethod), "no vertex shader, or stages past it; a stand-in");
+            return UntranslatedPipeline(riid, pipeline, kMethod);
+        }
+        const auto vertex = NativeStageProgram(desc->Stages.at(kVertexStage), kVertexShaderKind);
+        const auto pixel = HasCode(desc->Stages.at(kPixelStage))
+                               ? NativeStageProgram(desc->Stages.at(kPixelStage), kPixelShaderKind)
+                               : std::optional<std::vector<std::byte>>(std::vector<std::byte>{});
+        if (!vertex || !pixel)
+        {
+            Record(std::format("{} code", kMethod), "not readable; a stand-in");
+            return UntranslatedPipeline(riid, pipeline, kMethod);
+        }
+        D3D12_SHADER_BYTECODE vs{.pShaderBytecode = vertex->data(), .BytecodeLength = vertex->size()};
+        D3D12_SHADER_BYTECODE ps{.pShaderBytecode = pixel->data(), .BytecodeLength = pixel->size()};
+        std::vector<std::vector<std::byte>> kept;
+        std::optional<PipelineUserData> userData;
+        std::wstring label;
+        AddToLabel(label, L"vs", vs);
+        AddToLabel(label, L"ps", ps);
+        if (!ResolveShader(vs, kept, &userData, &PipelineUserData::Vertex) ||
+            (!pixel->empty() && !ResolveShader(ps, kept, &userData, &PipelineUserData::Pixel)))
+        {
+            return UntranslatedPipeline(riid, pipeline, kMethod);
+        }
+        auto native = std::make_shared<NativeGraphics>();
+        native->Device = device;
+        native->RootSignature = Unwrap<ID3D12RootSignature>(desc->RootSignature);
+        // `kept` holds the vertex shader's DXIL, then the pixel shader's.
+        native->Vertex = std::move(kept.at(0));
+        if (kept.size() > 1)
+        {
+            native->Pixel = std::move(kept.at(1));
+        }
+        if (riid != __uuidof(ID3D12PipelineState))
+        {
+            Record(std::format("{} {}", kMethod, FormatGuid(riid)), "asked for a console-only interface ID");
+        }
+        auto* const standIn = Wrap(Kind::PipelineState, nullptr);
+        standIn->Native = std::move(native);
+        *pipeline = standIn;
+        KeepUserData(pipeline, S_OK, userData, label);
+        return S_OK;
+    }
+    catch (...)
+    {
+        return UntranslatedPipeline(riid, pipeline, kMethod);
+    }
 }
 
 // device slot 29: CreatePlacedResource (desktop slot). Observed as (memory-heap stand-in, 0, buffer
@@ -3271,7 +3518,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateCommandSignature(const StandIn* self, cons
     }
     const bool compute = self->Bindings && self->Bindings->Pipeline && self->Bindings->Pipeline->IsCompute;
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
-        list != nullptr && BindUserData(self, *list, compute, "list::ExecuteIndirect"))
+        list != nullptr && (compute || ApplyNativePipeline(self, *list, "list::ExecuteIndirect")) &&
+        BindUserData(self, *list, compute, "list::ExecuteIndirect"))
     {
         list->ExecuteIndirect(Unwrap<ID3D12CommandSignature>(signature), count, Unwrap<ID3D12Resource>(arguments),
                               argumentOffset + OffsetOf(arguments), Unwrap<ID3D12Resource>(counts),
@@ -4124,10 +4372,10 @@ uint64_t STDMETHODCALLTYPE ListDriverHint(const StandIn* /*self*/, uint64_t /*fe
     self->SkipWork = IsUntranslated(pipeline);
     if (ListBindings* const bindings = BindingsOf(self))
     {
-        bindings->Pipeline = UserDataOf(pipeline);
-        bindings->Label = LabelOf(pipeline);
+        NotePipeline(*bindings, pipeline);
     }
-    if (!self->SkipWork)
+    // A native graphics pipeline's desktop one is set when the list draws.
+    if (!self->SkipWork && NativeOf(pipeline) == nullptr)
     {
         list->SetPipelineState(Unwrap<ID3D12PipelineState>(pipeline));
     }
@@ -4424,6 +4672,43 @@ ListSetGraphicsRootDescriptorTable(const StandIn* self, UINT index, D3D12_GPU_DE
     }
 }
 
+// The bound targets' formats, for native graphics pipelines. With `single`, the first handle starts a range.
+[[gsl::suppress("f.6")]] void NoteTargets(ID3D12GraphicsCommandList& list, DrawTargets& targets, UINT count,
+                                          bool single, std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> handles,
+                                          const std::optional<D3D12_CPU_DESCRIPTOR_HANDLE>& depth) noexcept
+{
+    UINT increment = 0;
+    if (ComPtr<ID3D12Device> device; single && count > 1 && SUCCEEDED(list.GetDevice(IID_PPV_ARGS(&device))))
+    {
+        increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
+    targets.Formats = {};
+    targets.Count = std::min<UINT>(count, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    targets.Samples = 1;
+    for (UINT index = 0; index < targets.Count; ++index)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = handles.front();
+        if (single)
+        {
+            handle.ptr += static_cast<size_t>(index) * increment;
+        }
+        else
+        {
+            handle = handles.subspan(index).front();
+        }
+        const auto [format, samples] = ViewTargets::Instance().Format(handle);
+        targets.Formats.at(index) = format;
+        targets.Samples = samples;
+    }
+    targets.Depth = DXGI_FORMAT_UNKNOWN;
+    if (depth)
+    {
+        const auto [format, samples] = ViewTargets::Instance().Format(*depth);
+        targets.Depth = format;
+        targets.Samples = samples;
+    }
+}
+
 // list slot 50: OMSetRenderTargets (desktop 46). Observed as (1, &RTV handle, ...), the same handle
 // the title then clears.
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
@@ -4464,6 +4749,10 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
     }
     list->OMSetRenderTargets(count, given == 0 ? nullptr : desktop.data(), single,
                              desktopDepth ? &*desktopDepth : nullptr);
+    if (ListBindings* const bindings = BindingsOf(self))
+    {
+        NoteTargets(*list, bindings->Targets, given == 0 ? 0 : count, single != FALSE, desktop, desktopDepth);
+    }
 }
 
 // list slot 52: ClearRenderTargetView (desktop 48). Observed as (RTV handle, color, 0, null).
@@ -4541,6 +4830,28 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
     list->IASetIndexBuffer(&desktop);
 }
 
+// The pipeline topology type a desktop primitive topology draws with.
+D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType(D3D12_PRIMITIVE_TOPOLOGY topology) noexcept
+{
+    switch (topology)
+    {
+    case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+    case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    default:
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    }
+}
+
 // list slot 20: IASetPrimitiveTopology (desktop slot). Observed as (4, triangle list).
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE ListIASetPrimitiveTopology(const StandIn* self,
                                                                            D3D12_PRIMITIVE_TOPOLOGY topology) noexcept
@@ -4569,6 +4880,10 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
         }
         topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
+    if (ListBindings* const bindings = BindingsOf(self))
+    {
+        bindings->Targets.Topology = TopologyType(topology);
+    }
     list->IASetPrimitiveTopology(topology);
 }
 
@@ -4581,7 +4896,8 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
         return;
     }
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
-        list != nullptr && BindUserData(self, *list, false, "list::DrawInstanced"))
+        list != nullptr && ApplyNativePipeline(self, *list, "list::DrawInstanced") &&
+        BindUserData(self, *list, false, "list::DrawInstanced"))
     {
         list->DrawInstanced(vertices, instances, firstVertex, firstInstance);
     }
@@ -4597,7 +4913,8 @@ ListOMSetRenderTargets(const StandIn* self, UINT count, const D3D12_CPU_DESCRIPT
         return;
     }
     if (auto* const list = InnerAs<ID3D12GraphicsCommandList>(self);
-        list != nullptr && BindUserData(self, *list, false, "list::DrawIndexedInstanced"))
+        list != nullptr && ApplyNativePipeline(self, *list, "list::DrawIndexedInstanced") &&
+        BindUserData(self, *list, false, "list::DrawIndexedInstanced"))
     {
         list->DrawIndexedInstanced(indices, instances, firstIndex, baseVertex, firstInstance);
     }
