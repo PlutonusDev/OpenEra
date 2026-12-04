@@ -97,7 +97,7 @@
         {
           "name": "XNetworking",
           "functions": {
-            "XNetworkingGetConnectivityHint": "missing",
+            "XNetworkingGetConnectivityHint": "implemented",
             "XNetworkingRegisterConnectivityHintChanged": "missing",
             "XNetworkingUnregisterConnectivityHintChanged": "missing"
           }

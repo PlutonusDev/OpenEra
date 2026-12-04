@@ -57,7 +57,7 @@ Results are collected through the [compatibility report](https://github.com/Plut
 
 | Title | Platform | Version | Furthest point | Report |
 | :--- | :--- | :--- | :--- | :--- |
-| A retail title | Xbox Series X\|S | — | Streams its startup data and presents frames, still empty: 3,059 of its 3,138 shaders are recompiled and read memory, but not yet textures or typed buffers (#219, #229); stops after a minute on a depth texture with unordered access that the desktop refuses (#234) | #166 |
+| A retail title | Xbox Series X\|S | — | Streams its startup data and presents frames, still empty: 3,059 of its 3,138 shaders are recompiled and read memory, but not yet textures or typed buffers (#219, #229); runs without stopping, but stops making progress after its first minute (#236) | #166 |
 
 ## API matrix
 
@@ -71,7 +71,7 @@ A GDK runtime function counts as implemented once titles reach it: through the r
 | GDK runtime | XAsync | 8 | 0 | 0 | 0 | 100.0% |
 | GDK runtime | XUser | 0 | 0 | 0 | 16 | 0.0% |
 | GDK runtime | XGameSave | 0 | 0 | 0 | 13 | 0.0% |
-| GDK runtime | XNetworking | 0 | 0 | 0 | 3 | 0.0% |
+| GDK runtime | XNetworking | 1 | 0 | 0 | 2 | 33.3% |
 | GDK runtime | XMem / XThread | 2 | 0 | 0 | 3 | 40.0% |
 | Windows system | Files | 15 | 0 | 0 | 0 | 100.0% |
 | Windows system | Memory | 12 | 0 | 0 | 0 | 100.0% |
@@ -87,7 +87,7 @@ A GDK runtime function counts as implemented once titles reach it: through the r
 | Direct3D 12 | ID3D12CommandQueue | 0 | 3 | 0 | 0 | 0.0% |
 | Input and audio | GameInput | 1 | 0 | 0 | 11 | 8.3% |
 | Input and audio | XAudio2 | 0 | 0 | 0 | 11 | 0.0% |
-| **Total** | | **109** | **42** | **0** | **100** | **43.4%** |
+| **Total** | | **110** | **42** | **0** | **99** | **43.8%** |
 
 ### GDK runtime
 
@@ -192,11 +192,11 @@ A GDK runtime function counts as implemented once titles reach it: through the r
 
 </details>
 
-<details><summary><b>XNetworking</b>: 0/3 implemented</summary>
+<details><summary><b>XNetworking</b>: 1/3 implemented</summary>
 
 | Function | Status |
 | :--- | :--- |
-| `XNetworkingGetConnectivityHint` | ⬜ Missing |
+| `XNetworkingGetConnectivityHint` | ✅ Implemented |
 | `XNetworkingRegisterConnectivityHintChanged` | ⬜ Missing |
 | `XNetworkingUnregisterConnectivityHintChanged` | ⬜ Missing |
 

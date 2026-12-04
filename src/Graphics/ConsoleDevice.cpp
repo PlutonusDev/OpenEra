@@ -214,8 +214,8 @@ private:
     std::vector<DescriptorRange> m_ranges;
 };
 
-// Logs why the desktop device was removed, once. A fence reads UINT64_MAX once it is.
-void ReportRemoval(ID3D12Fence& fence) noexcept
+// Logs why the desktop device was removed, once.
+void ReportRemoval(ID3D12Device& device) noexcept
 {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true))
@@ -224,17 +224,23 @@ void ReportRemoval(ID3D12Fence& fence) noexcept
     }
     try
     {
-        ComPtr<ID3D12Device> device;
-        if (SUCCEEDED(fence.GetDevice(IID_PPV_ARGS(&device))))
+        for (const auto& line : DescribeRemoval(device))
         {
-            for (const auto& line : DescribeRemoval(*device.Get()))
-            {
-                Core::DefaultLogger().Error("Graphics: {}", line);
-            }
+            Core::DefaultLogger().Error("Graphics: {}", line);
         }
     }
     catch (...) // NOLINT(bugprone-empty-catch): reporting is best effort.
     {
+    }
+}
+
+// A fence reads UINT64_MAX once the device is removed.
+[[gsl::suppress("f.6")]] void ReportRemoval(ID3D12Fence& fence) noexcept
+{
+    ComPtr<ID3D12Device> device;
+    if (SUCCEEDED(fence.GetDevice(IID_PPV_ARGS(&device))))
+    {
+        ReportRemoval(*device.Get());
     }
 }
 
@@ -1356,6 +1362,13 @@ HRESULT CreateChild(Kind kind, REFIID riid, void** out, std::string_view method,
             {
                 Record(std::format("{} {:#x}", method, std::bit_cast<uint32_t>(result)),
                        "the desktop device refused it");
+                if (result == DXGI_ERROR_DEVICE_REMOVED)
+                {
+                    if (const auto device = UnifiedMemory::Instance().Device())
+                    {
+                        ReportRemoval(*device.Get());
+                    }
+                }
                 return FromHresult(result);
             }
             *out = Wrap(kind, std::move(desktop));
@@ -1834,7 +1847,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResourceX(const StandIn* self, D3D12
         {
             const auto desktopClear = DesktopClear(clear);
             const HRESULT result = UnifiedMemory::Instance().CreatePlacedResource(
-                address, WithDesktopFormat(*desc), state, Pointer(desktopClear), placed, offset);
+                address, WithoutUnsupportedUses(WithDesktopFormat(*desc), "device::CreatePlacedResourceX"), state,
+                Pointer(desktopClear), placed, offset);
             if (FAILED(result))
             {
                 try
@@ -1882,7 +1896,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
         Record("device::slot133", "no desktop device, or no description");
         return E_NOTIMPL;
     }
-    const D3D12_RESOURCE_DESC desc = DesktopDescription(*desc1, "device::CreateResourceAtAddress");
+    const D3D12_RESOURCE_DESC desc = WithoutUnsupportedUses(
+        DesktopDescription(*desc1, "device::CreateResourceAtAddress"), "device::CreateResourceAtAddress");
     if (UnifiedMemory::Instance().Translate(address))
     {
         const HRESULT placed =
@@ -1978,6 +1993,19 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
     return title != 0 ? title : heap->GetCPUDescriptorHandleForHeapStart().ptr;
 }
 
+// Whether `resource` was made with `use`. A use the desktop couldn't give it was dropped when it was made
+// (WithoutUnsupportedUses), and a view for that use would remove the device, so it isn't made.
+[[gsl::suppress("f.6")]] bool MadeFor(ID3D12Resource* resource, D3D12_RESOURCE_FLAGS use,
+                                      std::string_view method) noexcept
+{
+    if (resource == nullptr || (resource->GetDesc().Flags & use) != 0)
+    {
+        return true;
+    }
+    Record(method, "of a resource made without that use on the desktop; not made");
+    return false;
+}
+
 // device slot 20: CreateRenderTargetView. Observed as (back buffer stand-in, null, handle), twice,
 // with handles one RTV increment apart: the desktop slot.
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
@@ -1985,7 +2013,10 @@ DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RE
                              D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
     const auto desktop = DesktopHandle(handle, "device::CreateRenderTargetView");
-    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
+    if (auto* const device = InnerAs<ID3D12Device>(self);
+        device != nullptr && desktop &&
+        MadeFor(Unwrap<ID3D12Resource>(resource), D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                "device::CreateRenderTargetView"))
     {
         auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
         if (view)
@@ -2820,7 +2851,10 @@ DeviceCreateDepthStencilView(const StandIn* self, void* resource, const D3D12_DE
                              D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
     const auto desktop = DesktopHandle(handle, "device::CreateDepthStencilView");
-    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
+    if (auto* const device = InnerAs<ID3D12Device>(self);
+        device != nullptr && desktop &&
+        MadeFor(Unwrap<ID3D12Resource>(resource), D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                "device::CreateDepthStencilView"))
     {
         auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
         if (view)
@@ -3422,7 +3456,10 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
     D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
     const auto desktop = DesktopHandle(handle, "device::CreateUnorderedAccessView");
-    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
+    if (auto* const device = InnerAs<ID3D12Device>(self);
+        device != nullptr && desktop &&
+        MadeFor(Unwrap<ID3D12Resource>(resource), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                "device::CreateUnorderedAccessView"))
     {
         auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
         if (view)

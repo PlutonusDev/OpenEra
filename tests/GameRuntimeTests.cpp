@@ -724,6 +724,30 @@ TEST_CASE("Mapped runtime interface slots reach OpenEra's implementations", "[gd
     CHECK(std::string(locale.data()).size() >= 2);
     CHECK(method.operator()<int32_t(void*, size_t, char*)>(package, 11)(package, 1, locale.data()) ==
           std::bit_cast<int32_t>(0x8007'007AU));
+
+    // XNetworkingGetConnectivityHint (15): the network is initialized; the level and cost are the host's.
+    const GUID kNetworking =
+        std::bit_cast<GUID>(MakeGuid(0x37E5'6907, 0x2F10, 0x41E8, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}));
+    const GUID kNetworkingInterface =
+        std::bit_cast<GUID>(MakeGuid(0xBF23'46B2, 0x39AF, 0x4658, {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}));
+    void* const networking = open(kNetworking, kNetworkingInterface);
+    struct ConnectivityHint
+    {
+        uint32_t Level;
+        uint32_t Cost;
+        uint32_t IanaInterfaceType;
+        bool NetworkInitialized;
+        bool ApproachingDataLimit;
+        bool OverDataLimit;
+        bool Roaming;
+    } hint{};
+    static_assert(sizeof(ConnectivityHint) == 16);
+    REQUIRE(method.operator()<int32_t(void*, ConnectivityHint*)>(networking, 15)(networking, &hint) == kOk);
+    CHECK(hint.NetworkInitialized);
+    CHECK(hint.Level <= 4);
+    CHECK(hint.Cost <= 3);
+    CHECK(method.operator()<int32_t(void*, ConnectivityHint*)>(networking, 15)(networking, nullptr) ==
+          std::bit_cast<int32_t>(0x8000'4003U));
 }
 
 TEST_CASE("GameInputCreate gives the host's GameInput, by name and by the console's ordinal", "[gdk][gameinput]")

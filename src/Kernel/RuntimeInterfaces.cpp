@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -214,6 +215,98 @@ AnalyticsInfo* SystemGetAnalyticsInfo(const Interface* /*self*/, AnalyticsInfo* 
     return result;
 }
 
+// XNetworkingConnectivityHint and its enumerations, as the reference pages declare them.
+enum class ConnectivityLevel : uint32_t // NOLINT(performance-enum-size): ABI type.
+{
+    Unknown = 0,
+    None = 1,
+    LocalAccess = 2,
+    InternetAccess = 3,
+    ConstrainedInternetAccess = 4,
+};
+enum class ConnectivityCost : uint32_t // NOLINT(performance-enum-size): ABI type.
+{
+    Unknown = 0,
+    Unrestricted = 1,
+    Fixed = 2,
+    Variable = 3,
+};
+struct ConnectivityHint
+{
+    ConnectivityLevel Level = ConnectivityLevel::Unknown;
+    ConnectivityCost Cost = ConnectivityCost::Unknown;
+    uint32_t IanaInterfaceType = 0;
+    bool NetworkInitialized = false;
+    bool ApproachingDataLimit = false;
+    bool OverDataLimit = false;
+    bool Roaming = false;
+};
+static_assert(sizeof(ConnectivityHint) == 16);
+
+// NL_NETWORK_CONNECTIVITY_HINT, which Windows' GetNetworkConnectivityHint fills (iphlpapi, Windows 10 2004 on). Its
+// levels match the console's, with one more, Hidden, for a network that hides its level.
+struct HostConnectivityHint
+{
+    int32_t Level = 0;
+    int32_t Cost = 0;
+    uint8_t ApproachingDataLimit = 0;
+    uint8_t OverDataLimit = 0;
+    uint8_t Roaming = 0;
+};
+static_assert(sizeof(HostConnectivityHint) == 12);
+
+[[gsl::suppress("type.1")]] std::optional<HostConnectivityHint> HostConnectivity() noexcept
+{
+    using Query = uint32_t WINAPI(HostConnectivityHint*);
+    static Query* const kQuery = []() noexcept -> Query*
+    {
+        auto* const iphlpapi = LoadLibraryExW(L"iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto found = iphlpapi == nullptr ? nullptr : GetProcAddress(iphlpapi, "GetNetworkConnectivityHint");
+        return found == nullptr ? nullptr : FromShimProc<Query>(ToShimProc(found));
+    }();
+    HostConnectivityHint hint{};
+    if (kQuery == nullptr || kQuery(&hint) != 0)
+    {
+        return std::nullopt;
+    }
+    return hint;
+}
+
+// XNetworkingGetConnectivityHint: the host's connectivity. The host's network is up before a title starts, so it's
+// always initialized, which titles wait for before any networking. Without the host's hint, internet access.
+int32_t NetworkingGetConnectivityHint(ConnectivityHint* hint) noexcept
+{
+    constexpr int32_t kHiddenLevel = 5;
+    constexpr int32_t kHighestCost = 3;
+    constexpr uint32_t kEthernet = 6; // IANA ethernetCsmacd.
+    if (hint == nullptr)
+    {
+        return kPointer;
+    }
+    *hint = ConnectivityHint{};
+    hint->NetworkInitialized = true;
+    if (const auto host = HostConnectivity())
+    {
+        const int32_t level = host->Level == kHiddenLevel ? static_cast<int32_t>(ConnectivityLevel::None) : host->Level;
+        hint->Level = level >= 0 && level <= static_cast<int32_t>(ConnectivityLevel::ConstrainedInternetAccess)
+                          ? static_cast<ConnectivityLevel>(level)
+                          : ConnectivityLevel::Unknown;
+        hint->Cost = host->Cost >= 0 && host->Cost <= kHighestCost ? static_cast<ConnectivityCost>(host->Cost)
+                                                                   : ConnectivityCost::Unknown;
+        hint->ApproachingDataLimit = host->ApproachingDataLimit != 0;
+        hint->OverDataLimit = host->OverDataLimit != 0;
+        hint->Roaming = host->Roaming != 0;
+    }
+    else
+    {
+        hint->Level = ConnectivityLevel::InternetAccess;
+        hint->Cost = ConnectivityCost::Unrestricted;
+    }
+    hint->IanaInterfaceType =
+        hint->Level == ConnectivityLevel::None || hint->Level == ConnectivityLevel::Unknown ? 0 : kEthernet;
+    return kOk;
+}
+
 // A documented runtime function as an interface method: the same arguments after the interface pointer.
 template <auto Function>
 struct Method;
@@ -249,6 +342,10 @@ constexpr GuidBytes kGameApi = MakeGuid(0x973A'344E, 0x24BF, 0x4D0F, {0x84, 0x57
 // {AF406016-E850-4AA8-A88D-2F3DCB9DAC7E}: queried where the application reads its package.
 constexpr GuidBytes kPackageApi =
     MakeGuid(0xAF40'6016, 0xE850, 0x4AA8, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E});
+// {37E56907-2F10-41E8-B72F-36EDB185331A} with interface {BF2346B2-39AF-4658-B5EA-44713C7E83B3}: queried where the
+// application checks networking (#130).
+constexpr GuidBytes kNetworkingApi =
+    MakeGuid(0x37E5'6907, 0x2F10, 0x41E8, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A});
 
 Vtable CoreVtable() noexcept
 {
@@ -319,6 +416,14 @@ Vtable PackageVtable() noexcept
     return table;
 }
 
+Vtable NetworkingVtable() noexcept
+{
+    Vtable table = MakeVtable(std::make_index_sequence<kRecordedSlots>{});
+    // (&hint): the application's networking check reports it failing by name. A retail title asks each frame.
+    table.at(15) = AsSlot<&NetworkingGetConnectivityHint>();
+    return table;
+}
+
 const SlotFunction* VtableFor(const GuidBytes& api) noexcept
 {
     static const Vtable kRecording = MakeVtable(std::make_index_sequence<kRecordedSlots>{});
@@ -327,11 +432,13 @@ const SlotFunction* VtableFor(const GuidBytes& api) noexcept
     static const Vtable kSystemId = SystemIdVtable();
     static const Vtable kGame = GameVtable();
     static const Vtable kPackage = PackageVtable();
-    static const std::array<std::pair<GuidBytes, const Vtable*>, 5> kMapped = {{{kCoreApi, &kCore},
+    static const Vtable kNetworking = NetworkingVtable();
+    static const std::array<std::pair<GuidBytes, const Vtable*>, 6> kMapped = {{{kCoreApi, &kCore},
                                                                                 {kSystemApi, &kSystem},
                                                                                 {kSystemIdApi, &kSystemId},
                                                                                 {kGameApi, &kGame},
-                                                                                {kPackageApi, &kPackage}}};
+                                                                                {kPackageApi, &kPackage},
+                                                                                {kNetworkingApi, &kNetworking}}};
     const auto found = std::ranges::find_if(kMapped, [&api](const auto& entry) noexcept { return entry.first == api; });
     return found == kMapped.end() ? kRecording.data() : found->second->data();
 }
