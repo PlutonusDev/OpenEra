@@ -27,7 +27,6 @@ struct PipelineUserData
     std::vector<UserDataEntry> Vertex;
     std::vector<UserDataEntry> Pixel;
     std::vector<UserDataEntry> Compute;
-    std::wstring Shaders; // Each stage and the start of its shader's hash, to mark its work for DRED.
 };
 
 void SetRootConstants(RootArguments& arguments, uint32_t parameter, std::span<const uint32_t> values, uint32_t offset);
