@@ -364,6 +364,7 @@ struct ListBindings
     std::optional<uint32_t> GraphicsMemory;
     std::optional<uint32_t> ComputeMemory;
     std::shared_ptr<const PipelineUserData> Pipeline;
+    std::shared_ptr<const std::wstring> Label;        // The pipeline's.
     std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> Views; // ShaderMemory's views in the bound view heap.
     UserDataPool* Pool = nullptr;                     // The list's allocator's.
 };
@@ -406,6 +407,8 @@ struct StandIn
     std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> ViewTableGpu;
     // Pipelines with recompiled shaders: the user data they read.
     std::shared_ptr<const PipelineUserData> UserData;
+    // Pipelines: each stage and the start of its shader's hash, to mark their work for DRED.
+    std::shared_ptr<const std::wstring> Label;
     // Lists: made on first use. Allocators: made when a list first needs it.
     mutable std::unique_ptr<ListBindings> Bindings;
     std::unique_ptr<UserDataPool> Pool;
@@ -838,6 +841,11 @@ std::shared_ptr<const PipelineUserData> UserDataOf(const void* pipeline) noexcep
     return IsStandIn(pipeline) ? static_cast<const StandIn*>(pipeline)->UserData : nullptr;
 }
 
+std::shared_ptr<const std::wstring> LabelOf(const void* pipeline) noexcept
+{
+    return IsStandIn(pipeline) ? static_cast<const StandIn*>(pipeline)->Label : nullptr;
+}
+
 // A list starts over (created or reset): nothing bound, user data from `allocator`.
 void ResetBindings(const StandIn* list, void* allocator, const void* pipeline) noexcept
 {
@@ -849,7 +857,12 @@ void ResetBindings(const StandIn* list, void* allocator, const void* pipeline) n
         bindings->ComputeMemory.reset();
         bindings->Views.reset();
         bindings->Pipeline = UserDataOf(pipeline);
+        bindings->Label = LabelOf(pipeline);
         bindings->Pool = PoolOf(allocator);
+    }
+    if (list != nullptr && RemovalDataEnabled())
+    {
+        ForgetWork(list->Inner.Get());
     }
 }
 
@@ -907,9 +920,9 @@ void NoteRootAddress(const StandIn* list, bool compute, uint32_t parameter, uint
 // Before a draw or dispatch with recompiled shaders: their user data, written to the allocator's memory now,
 // the memory views and the page table. False if they can't be bound; the work is then skipped, since the
 // shaders would read unbound views.
-[[gsl::suppress("f.6"), gsl::suppress("type.1")]] bool BindUserData(const StandIn* self,
-                                                                    ID3D12GraphicsCommandList& list, bool compute,
-                                                                    std::string_view method) noexcept
+[[gsl::suppress("f.6"), gsl::suppress("type.1")]] bool BindStageUserData(const StandIn* self,
+                                                                         ID3D12GraphicsCommandList& list, bool compute,
+                                                                         std::string_view method) noexcept
 {
     const ListBindings* const bindings = self == nullptr ? nullptr : self->Bindings.get();
     if (bindings == nullptr || bindings->Pipeline == nullptr)
@@ -955,12 +968,6 @@ void NoteRootAddress(const StandIn* list, bool compute, uint32_t parameter, uint
             return false;
         }
         const std::array<uint32_t, 2> words{static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
-        if (RemovalDataEnabled() && !pipeline.Shaders.empty())
-        {
-            // A context in the breadcrumbs: which shaders a hung draw or dispatch ran.
-            list.SetMarker(0, pipeline.Shaders.c_str(),
-                           static_cast<UINT>((pipeline.Shaders.size() + 1) * sizeof(wchar_t)));
-        }
         if (compute)
         {
             list.SetComputeRootDescriptorTable(*parameter, *bindings->Views);
@@ -979,6 +986,22 @@ void NoteRootAddress(const StandIn* list, bool compute, uint32_t parameter, uint
     {
         return false;
     }
+}
+
+// BindStageUserData, then, with removal data on, notes the shaders the work about to be recorded runs.
+bool BindUserData(const StandIn* self, ID3D12GraphicsCommandList& list, bool compute, std::string_view method) noexcept
+{
+    if (!BindStageUserData(self, list, compute, method))
+    {
+        return false;
+    }
+    if (RemovalDataEnabled())
+    {
+        const ListBindings* const bindings = self == nullptr ? nullptr : self->Bindings.get();
+        NoteWork(&list, bindings != nullptr && bindings->Label != nullptr ? std::wstring_view(*bindings->Label)
+                                                                          : std::wstring_view());
+    }
+    return true;
 }
 
 template <typename Interface>
@@ -2381,26 +2404,76 @@ template <typename Use>
                : std::span(static_cast<const std::byte*>(shader.pShaderBytecode), shader.BytecodeLength);
 }
 
-// Whether recompiled DXIL reads user data or memory through ShaderMemory: its page table's name is in the
-// DXIL's resource metadata.
-bool UsesShaderMemory(std::span<const std::byte> dxil)
+// Whether recompiled DXIL reads user data or memory through ShaderMemory: it binds ShaderMemory's register space.
+// Its resource names aren't there to look for; the compiler strips them.
+bool UsesShaderMemory(std::span<const std::byte> dxil) noexcept
 {
-    constexpr std::string_view kName = "g_pages";
-    return !std::ranges::search(dxil, std::as_bytes(std::span(kName))).empty();
+    return BindsRegisterSpace(dxil, ShaderMemory::kSpace);
 }
 
-// The user data a pipeline's recompiled shaders read, kept on its stand-in.
-void KeepUserData(void** pipeline, HRESULT result, const std::optional<PipelineUserData>& userData) noexcept
+// The user data a pipeline's recompiled shaders read, and its label, kept on its stand-in.
+void KeepUserData(void** pipeline, HRESULT result, const std::optional<PipelineUserData>& userData,
+                  const std::wstring& label) noexcept
 {
-    if (FAILED(result) || !userData || pipeline == nullptr || *pipeline == nullptr || !IsStandIn(*pipeline))
+    if (FAILED(result) || pipeline == nullptr || *pipeline == nullptr || !IsStandIn(*pipeline))
     {
         return;
     }
     try
     {
-        static_cast<StandIn*>(*pipeline)->UserData = std::make_shared<const PipelineUserData>(*userData);
+        auto& standIn = *static_cast<StandIn*>(*pipeline);
+        if (userData)
+        {
+            standIn.UserData = std::make_shared<const PipelineUserData>(*userData);
+        }
+        if (!label.empty())
+        {
+            standIn.Label = std::make_shared<const std::wstring>(label);
+        }
     }
     catch (...) // NOLINT(bugprone-empty-catch): its draws are then made without user data.
+    {
+    }
+}
+
+// Adds a shader to a pipeline's label: its stage and the start of its hash, the native container's or, for DXIL
+// the title passed as it is, the container's own.
+[[gsl::suppress("bounds.1")]] void AddToLabel(std::wstring& label, std::wstring_view stage,
+                                              const D3D12_SHADER_BYTECODE& shader) noexcept
+{
+    try
+    {
+        const auto bytes = BytesOf(shader);
+        std::string digits;
+        if (IsNativeShader(bytes))
+        {
+            if (const auto hash = HashShader(bytes))
+            {
+                constexpr size_t kHashDigits = 16;
+                digits = ToHex(*hash).substr(0, kHashDigits);
+            }
+        }
+        else if (constexpr size_t kDigestEnd = 12; bytes.size() >= kDigestEnd)
+        {
+            digits = "dxil ";
+            for (const std::byte value : bytes.subspan(4, kDigestEnd - 4))
+            {
+                digits += std::format("{:02x}", static_cast<unsigned>(value));
+            }
+        }
+        if (digits.empty())
+        {
+            return;
+        }
+        if (!label.empty())
+        {
+            label += L' ';
+        }
+        label += stage;
+        label += L' ';
+        label.append(digits.begin(), digits.end());
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): a label is only for diagnostics.
     {
     }
 }
@@ -2433,27 +2506,6 @@ void KeepUserData(void** pipeline, HRESULT result, const std::optional<PipelineU
             if (const auto native = ReadNativeProgram(BytesOf(shader)); native && stage != nullptr)
             {
                 (**userData).*stage = native->UserData;
-            }
-            if (const auto hash = HashShader(BytesOf(shader)))
-            {
-                constexpr size_t kHashDigits = 16;
-                const std::string digits = ToHex(*hash).substr(0, kHashDigits);
-                using namespace std::string_view_literals;
-                std::wstring_view name = L"cs"sv;
-                if (stage == &PipelineUserData::Vertex)
-                {
-                    name = L"vs"sv;
-                }
-                else if (stage == &PipelineUserData::Pixel)
-                {
-                    name = L"ps"sv;
-                }
-                auto& shaders = (**userData).Shaders;
-                if (!shaders.empty())
-                {
-                    shaders += L' ';
-                }
-                shaders += std::format(L"{} {}", name, std::wstring(digits.begin(), digits.end()));
             }
         }
         kept.push_back(std::move(*dxil));
@@ -2557,6 +2609,9 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
     std::ranges::transform(desktop.RTVFormats, std::begin(desktop.RTVFormats), ToDesktopFormat);
     std::vector<std::vector<std::byte>> kept;
     std::optional<PipelineUserData> userData;
+    std::wstring label;
+    AddToLabel(label, L"vs", desktop.VS);
+    AddToLabel(label, L"ps", desktop.PS);
     if (!ResolveShader(desktop.VS, kept, &userData, &PipelineUserData::Vertex) ||
         !ResolveShader(desktop.PS, kept, &userData, &PipelineUserData::Pixel))
     {
@@ -2583,7 +2638,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
                 }
                 return result;
             }));
-    KeepUserData(pipeline, result, userData);
+    KeepUserData(pipeline, result, userData, label);
     return result;
 }
 
@@ -2616,6 +2671,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
     desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
     std::vector<std::vector<std::byte>> kept;
     std::optional<PipelineUserData> userData;
+    std::wstring label;
+    AddToLabel(label, L"cs", desktop.CS);
     if (!ResolveShader(desktop.CS, kept, &userData, &PipelineUserData::Compute))
     {
         return UntranslatedPipeline(riid, pipeline, "device::CreateComputePipelineState");
@@ -2644,7 +2701,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
                 }
                 return result;
             }));
-    KeepUserData(pipeline, result, userData);
+    KeepUserData(pipeline, result, userData, label);
     return result;
 }
 
@@ -3254,6 +3311,7 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
         std::vector<uint64_t> words((desc->SizeInBytes + 7) / 8);
         std::vector<std::vector<std::byte>> kept; // DXIL for native shaders, until the pipeline is made.
         std::optional<PipelineUserData> userData;
+        std::wstring label;
         std::memcpy(words.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
         const auto stream = std::as_writable_bytes(std::span(words)).first(desc->SizeInBytes);
         for (size_t offset = 0; offset + sizeof(uint32_t) <= stream.size();)
@@ -3275,20 +3333,26 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
                 const auto value = stream.subspan(offset + sizeof(void*), sizeof(shader));
                 std::memcpy(&shader, value.data(), sizeof(shader));
                 std::vector<UserDataEntry> PipelineUserData::* stage = nullptr;
+                using namespace std::string_view_literals;
+                std::wstring_view name = L"shader"sv;
                 switch (type)
                 {
                 case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
                     stage = &PipelineUserData::Vertex;
+                    name = L"vs"sv;
                     break;
                 case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
                     stage = &PipelineUserData::Pixel;
+                    name = L"ps"sv;
                     break;
                 case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
                     stage = &PipelineUserData::Compute;
+                    name = L"cs"sv;
                     break;
                 default:
                     break;
                 }
+                AddToLabel(label, name, shader);
                 if (!ResolveShader(shader, kept, stage == nullptr ? nullptr : &userData, stage))
                 {
                     return UntranslatedPipeline(riid, pipeline, "device::CreatePipelineState");
@@ -3341,7 +3405,7 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
                     }
                     return result;
                 }));
-        KeepUserData(pipeline, result, userData);
+        KeepUserData(pipeline, result, userData, label);
         return result;
     }
     catch (...)
@@ -3944,6 +4008,7 @@ uint64_t STDMETHODCALLTYPE ListDriverHint(const StandIn* /*self*/, uint64_t /*fe
     if (ListBindings* const bindings = BindingsOf(self))
     {
         bindings->Pipeline = UserDataOf(pipeline);
+        bindings->Label = LabelOf(pipeline);
     }
     if (!self->SkipWork)
     {

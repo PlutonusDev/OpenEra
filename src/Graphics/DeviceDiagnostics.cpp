@@ -3,11 +3,15 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <format>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <tuple>
@@ -90,6 +94,39 @@ std::string_view NameOf(D3D12_AUTO_BREADCRUMB_OP op) noexcept
     }
 }
 
+bool IsWork(D3D12_AUTO_BREADCRUMB_OP op) noexcept
+{
+    switch (op)
+    {
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED:
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED:
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT:
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH:
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Each list's last few recordings, newest last: a list is often reset and recorded again before the GPU runs it.
+constexpr size_t kRecordings = 8;
+using Recording = std::vector<std::wstring>;
+struct Work
+{
+    std::mutex Lock;
+    std::map<const void*, std::deque<Recording>> Lists;
+};
+
+Work& Noted() noexcept // NOLINT(bugprone-exception-escape): an empty map and mutex are made without allocating.
+{
+    static Work work;
+    return work;
+}
+
+// The shaders of a list's `ordinal`th draw or dispatch, from its newest recording with `total` of them.
+std::optional<std::string> NotedWork(const void* list, std::ptrdiff_t ordinal, std::ptrdiff_t total);
+
 std::string Describe(D3D12_AUTO_BREADCRUMB_OP op)
 {
     const auto name = NameOf(op);
@@ -160,6 +197,16 @@ std::string NameOf(const char* nameA, const wchar_t* nameW, const Object* object
         {
             std::string line =
                 std::format("  {}{} {}", index == done ? "> " : "  ", index, Describe(history.subspan(index).front()));
+            if (index == done && IsWork(history.subspan(index).front()))
+            {
+                const auto before = history.first(index);
+                const auto ordinal = std::ranges::count_if(before, IsWork);
+                const auto total = std::ranges::count_if(history, IsWork);
+                if (const auto shaders = NotedWork(node->pCommandList, ordinal, total))
+                {
+                    line += " [" + *shaders + "]";
+                }
+            }
             for (const auto& context : contexts)
             {
                 if (context.BreadcrumbIndex == index && context.pContextString != nullptr)
@@ -249,7 +296,62 @@ std::optional<std::string> Setting(const char* name) noexcept
     {
     }
 }
+std::optional<std::string> NotedWork(const void* list, std::ptrdiff_t ordinal, std::ptrdiff_t total)
+{
+    Work& work = Noted();
+    const std::scoped_lock lock(work.Lock);
+    const auto found = work.Lists.find(list);
+    if (found == work.Lists.end())
+    {
+        return std::nullopt;
+    }
+    const auto newestFirst = std::views::reverse(found->second);
+    const auto match = std::ranges::find_if(newestFirst, [total](const Recording& recording)
+                                            { return std::ssize(recording) == total; });
+    if (match == newestFirst.end() || ordinal < 0 || ordinal >= total)
+    {
+        return std::nullopt;
+    }
+    const std::wstring& shaders = *std::next(match->begin(), ordinal);
+    return shaders.empty() ? std::string("no native shaders") : Narrow(shaders.c_str());
+}
 } // namespace
+
+[[gsl::suppress("f.6")]] void NoteWork(const void* list, std::wstring_view shaders) noexcept
+{
+    try
+    {
+        Work& work = Noted();
+        const std::scoped_lock lock(work.Lock);
+        auto& recordings = work.Lists[list];
+        if (recordings.empty())
+        {
+            recordings.emplace_back();
+        }
+        recordings.back().emplace_back(shaders);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): only for diagnostics.
+    {
+    }
+}
+
+[[gsl::suppress("f.6")]] void ForgetWork(const void* list) noexcept
+{
+    try
+    {
+        Work& work = Noted();
+        const std::scoped_lock lock(work.Lock);
+        auto& recordings = work.Lists[list];
+        recordings.emplace_back();
+        while (recordings.size() > kRecordings)
+        {
+            recordings.pop_front();
+        }
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): only for diagnostics.
+    {
+    }
+}
 
 bool RemovalDataEnabled() noexcept
 {

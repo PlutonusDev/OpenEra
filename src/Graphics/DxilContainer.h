@@ -65,6 +65,10 @@ struct ContainerPart
 // A DXIL part's LLVM bitcode, where its program header points; nothing if it has none there.
 [[nodiscard]] std::optional<std::span<const std::byte>> ProgramBitcode(std::span<const std::byte> dxilPart) noexcept;
 
+// Whether a container's shader binds a resource in register space `space`, from its pipeline state validation part
+// (PSV0), which the compiler keeps when it strips reflection and resource names.
+[[nodiscard]] bool BindsRegisterSpace(std::span<const std::byte> container, uint32_t space) noexcept;
+
 // A version 1.0 container of `parts`, in order, with its digest.
 [[nodiscard]] std::vector<std::byte> WriteContainer(std::span<const ContainerPart> parts);
 
