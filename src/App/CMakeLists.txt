@@ -1,6 +1,10 @@
 add_library(OpenEraApp STATIC
     LogWindow.h
     LogWindow.cpp
+    PerformanceOverlay.h
+    PerformanceOverlay.cpp
+    PerformanceStats.h
+    PerformanceStats.cpp
     RunReport.h
     RunReport.cpp
     Settings.h
@@ -20,6 +24,8 @@ target_link_libraries(OpenEraApp
     PRIVATE
         OpenEra::CompileOptions
         OpenEra::CoreCheck
+        dxgi
+        pdh
         winmm)
 
 # The openera command-line launcher. OpenEraTlsSlot.dll must sit next to it.

@@ -18,6 +18,7 @@
 #include <Windows.h>
 #include <timeapi.h>
 
+#include "App/PerformanceOverlay.h"
 #include "App/RunReport.h"
 #include "App/Settings.h"
 #include "App/Splash.h"
@@ -481,6 +482,12 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
         splash.emplace(SplashStatus(config.Config->DisplayName),
                        version.empty() ? std::wstring(L"OpenEra")
                                        : L"OpenEra " + std::wstring(version.begin(), version.end()));
+    }
+    std::optional<PerformanceOverlay> overlay;
+    if (options.Start)
+    {
+        overlay.emplace(options.ShowPerformance);
+        logger.Info("Launch: Shift+F1 shows or hides the performance overlay");
     }
     CrashReportingScope crashes(logger, session->Stubs);
     const TimerResolutionScope timer;

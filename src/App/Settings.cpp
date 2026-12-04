@@ -67,6 +67,12 @@ std::vector<Core::SettingDefinition> LauncherSettings()
          .Default = true,
          .Description = "Show an animated OpenEra splash over a console title's window until its first frame.",
          .Choices = {}},
+        {.Key = std::string(Setting::kPerformanceOverlay),
+         .Type = SettingType::Bool,
+         .Default = false,
+         .Description = "Show the performance overlay (frame rate and times, CPU, GPU and memory use) when a title "
+                        "starts. Shift+F1 shows or hides it either way.",
+         .Choices = {}},
     };
 }
 
