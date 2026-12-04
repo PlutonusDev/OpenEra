@@ -41,7 +41,7 @@ The tracked functions are the public APIs needed for milestone [M1: Series X|S t
 | Graphics | Desktop DXGI / Direct3D 12 on the preferred GPU (NVIDIA or AMD first, `--gpu` to choose) | ✅ Done | #27 |
 | Graphics | D3D12.x device and COM wrappers | 🟡 In progress | #27, #143 |
 | Graphics | Command list and resource translation | 🟡 In progress | #28, #112, #143 |
-| Graphics | RDNA2 shader recompiler (to DXIL) | 🟡 In progress | #219, #220, #221, #228, #229, #230 |
+| Graphics | RDNA2 shader recompiler (to DXIL) | 🟡 In progress | #219, #220, #221, #228, #229, #230, #239 |
 | Graphics | Console texture layouts | ⚪ Planned | #51, #146 |
 | Graphics | Presentation to a desktop window | 🟡 In progress | #29 |
 | Input | GameInput gamepad mapping | ⚪ Planned | #30 |

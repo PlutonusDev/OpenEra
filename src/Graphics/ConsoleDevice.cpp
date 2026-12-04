@@ -3076,6 +3076,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* self,
         const auto program = NativeComputeProgram(*desc);
         if (device == nullptr || !program)
         {
+            Record(std::format("{} header {:#x} code {:#x}", kMethod, desc->Header.Size, desc->Stage.Code.Size),
+                   "header or code not readable; a stand-in");
             return UntranslatedPipeline(riid, pipeline, kMethod);
         }
         const D3D12_COMPUTE_PIPELINE_STATE_DESC compute{
