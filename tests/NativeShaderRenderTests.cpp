@@ -483,3 +483,26 @@ TEST_CASE("Buffer and global loads and stores reach memory", "[graphics][shaders
                                        {0x408, Bits(5.0f)}});
     CheckEveryPixel(Render(PixelShader(body), memory), {3.0f, 2.0f, 5.0f, 4.0f});
 }
+
+TEST_CASE("Typed buffer loads convert their format", "[graphics][shaders][rdna2]")
+{
+    // Element 1 of an 8-byte-stride buffer: 8_8_8_8 unorm, then an 8-bit unorm and a 16-bit float.
+    Program body;
+    body.Smem("s_load_dwordx4", 4, 0, 0)
+        .Sopp("s_waitcnt")
+        .Vop1("v_mov_b32", 6, Int(1))
+        .Mtbuf("tbuffer_load_format_x", 2, 6, 4, 1, 4)      // 8 unorm
+        .Mtbuf("tbuffer_load_format_x", 3, 6, 4, 13, 6)     // 16 float
+        .Mtbuf("tbuffer_load_format_xyzw", 10, 6, 4, 56, 0) // 8_8_8_8 unorm
+        .Mtbuf("tbuffer_load_format_xy", 14, 6, 4, 1, 0)    // y is past the format: 0
+        .Sopp("s_waitcnt")
+        .Vop2("v_add_f32", 4, V(11), V(15))
+        .Vop1("v_mov_b32", 5, V(13));
+    const auto base = kTitle + 0x400;
+    const auto memory = Memory(0x200, {{0x200, static_cast<uint32_t>(base)},
+                                       {0x204, static_cast<uint32_t>(base >> 32) | (8U << 16)},
+                                       {0x208, 4},
+                                       {0x408, 0xFF66'3300},
+                                       {0x40C, 0x3C00'0080}});
+    CheckEveryPixel(Render(PixelShader(body), memory), {128.0f / 255.0f, 1.0f, 0.2f, 1.0f});
+}

@@ -323,6 +323,96 @@ bool IsVectorMemory(std::string_view op)
     return std::ranges::find(kNarrow, op) != kNarrow.end();
 }
 
+// A typed buffer format: RDNA's unified BUF_FMT, numbered as in LLVM's AMDGPU backend. Formats whose components
+// are all 8, 16 or 32 bits are read; packed ones (10_11_11, 2_10_10_10 and the like) aren't.
+enum class Numeric : uint8_t
+{
+    Unorm,
+    Snorm,
+    Uscaled,
+    Sscaled,
+    Uint,
+    Sint,
+    Float
+};
+
+struct BufferFormat
+{
+    uint32_t Components = 0;
+    uint32_t Bits = 0;
+    Numeric Kind = Numeric::Uint;
+};
+
+std::optional<BufferFormat> TypedBufferFormat(uint32_t format) noexcept
+{
+    struct Family
+    {
+        uint32_t First;
+        uint32_t Components;
+        uint32_t Bits;
+    };
+    // 8- and 16-bit families run unorm, snorm, uscaled, sscaled, uint, sint, then float for 16 bits.
+    static constexpr std::array<Family, 6> kNarrow{{{.First = 1, .Components = 1, .Bits = 8},
+                                                    {.First = 7, .Components = 1, .Bits = 16},
+                                                    {.First = 14, .Components = 2, .Bits = 8},
+                                                    {.First = 23, .Components = 2, .Bits = 16},
+                                                    {.First = 56, .Components = 4, .Bits = 8},
+                                                    {.First = 65, .Components = 4, .Bits = 16}}};
+    // 32-bit families run uint, sint, float.
+    static constexpr std::array<Family, 4> kWide{{{.First = 20, .Components = 1, .Bits = 32},
+                                                  {.First = 62, .Components = 2, .Bits = 32},
+                                                  {.First = 72, .Components = 3, .Bits = 32},
+                                                  {.First = 75, .Components = 4, .Bits = 32}}};
+    for (const Family& family : kNarrow)
+    {
+        const uint32_t kinds = family.Bits == 16 ? 7 : 6;
+        if (format >= family.First && format < family.First + kinds)
+        {
+            return BufferFormat{.Components = family.Components,
+                                .Bits = family.Bits,
+                                .Kind = static_cast<Numeric>(format - family.First)};
+        }
+    }
+    for (const Family& family : kWide)
+    {
+        if (format >= family.First && format < family.First + 3)
+        {
+            return BufferFormat{.Components = family.Components,
+                                .Bits = family.Bits,
+                                .Kind =
+                                    static_cast<Numeric>(static_cast<uint32_t>(Numeric::Uint) + format - family.First)};
+        }
+    }
+    return std::nullopt;
+}
+
+// A component's raw bits `raw` (an HLSL uint) converted as `format` says, as the bits a VGPR gets.
+std::string ConvertComponent(const BufferFormat& format, const std::string& raw)
+{
+    const uint32_t shift = 32 - format.Bits;
+    const std::string signedValue =
+        shift == 0 ? std::format("int({})", raw) : std::format("(int({} << {}u) >> {})", raw, shift, shift);
+    const uint32_t largest = format.Bits == 32 ? 0 : (1U << format.Bits) - 1;
+    switch (format.Kind)
+    {
+    case Numeric::Unorm:
+        return std::format("asuint(float({}) / {}.0)", raw, largest);
+    case Numeric::Snorm:
+        return std::format("asuint(max(float({}) / {}.0, -1.0))", signedValue, largest >> 1);
+    case Numeric::Uscaled:
+        return std::format("asuint(float({}))", raw);
+    case Numeric::Sscaled:
+        return std::format("asuint(float({}))", signedValue);
+    case Numeric::Sint:
+        return std::format("uint({})", signedValue);
+    case Numeric::Float:
+        return format.Bits == 16 ? std::format("asuint(f16tof32({}))", raw) : raw;
+    case Numeric::Uint:
+        break;
+    }
+    return raw;
+}
+
 uint32_t Bits(uint32_t word, uint32_t offset, uint32_t count) noexcept
 {
     return (word >> offset) & ((count >= 32 ? 0U : (1U << count)) - 1U);
@@ -739,6 +829,7 @@ private:
     void EmitDs(const Decoded& decoded);
     void EmitSmem(const Decoded& decoded);
     void EmitMubuf(const Decoded& decoded);
+    void EmitMtbuf(const Decoded& decoded);
     void EmitGlobal(const Decoded& decoded);
     // A buffer or global operation `op` at `a` (a uint64_t in scope), its dword `i` in range where `inRange(i)`.
     void EmitVectorMemory(std::string_view op, uint32_t data, uint32_t vdst, bool returns,
@@ -2405,6 +2496,69 @@ void Translator::EmitMubuf(const Decoded& decoded)
     Line("}");
 }
 
+// tbuffer_load_format_*: a buffer load whose instruction gives the element's format, converted per component.
+// Components the format lacks read 0, and 1 for w.
+void Translator::EmitMtbuf(const Decoded& decoded)
+{
+    const std::string_view name = decoded.Name;
+    constexpr std::string_view kLoad = "tbuffer_load_format_";
+    const std::string_view channels = name.starts_with(kLoad) ? name.substr(kLoad.size()) : std::string_view{};
+    if (channels.empty() || channels.size() > 4 || channels.starts_with("d16"))
+    {
+        Unsupported(name);
+        return;
+    }
+    const auto words = decoded.Instruction.Words;
+    const uint32_t first = words.front();
+    const uint32_t second = words.subspan(1).front();
+    const uint32_t formatCode = Bits(first, 19, 7);
+    const auto format = TypedBufferFormat(formatCode);
+    if (!format)
+    {
+        Unsupported(std::format("{} format {}", name, formatCode));
+        return;
+    }
+    m_usesMemory = true;
+    const uint32_t offset = Bits(first, 0, 12);
+    const bool offen = Bits(first, 12, 1) != 0;
+    const bool idxen = Bits(first, 13, 1) != 0;
+    const uint32_t vaddr = Bits(second, 0, 8);
+    const uint32_t vdata = Bits(second, 8, 8);
+    const uint32_t resource = Bits(second, 16, 5) * 4;
+    const std::string soffset = Source(Bits(second, 24, 8), Width::B32);
+    Line(std::format("{{ uint d1 = {}; uint stride = (d1 >> 16) & 0x3FFFu; uint records = {}; uint index = {}; "
+                     "uint off = {} + {}u;",
+                     Sgpr(resource + 1), Sgpr(resource + 2), idxen ? Vgpr(vaddr) : std::string("0u"),
+                     offen ? Vgpr(vaddr + (idxen ? 1 : 0)) : std::string("0u"), offset));
+    Line(std::format("uint64_t a = U64({}, d1 & 0xFFFFu) + uint64_t({}) + uint64_t(off) + uint64_t(index) * "
+                     "uint64_t(stride);",
+                     Sgpr(resource), soffset));
+    const uint32_t bytes = format->Bits / 8;
+    const bool integer = format->Kind == Numeric::Uint || format->Kind == Numeric::Sint;
+    for (uint32_t component = 0; component < channels.size(); ++component)
+    {
+        std::string value;
+        if (component < format->Components)
+        {
+            const uint32_t at = component * bytes;
+            const std::string inRange = idxen ? std::string("index < records") : std::format("off + {}u < records", at);
+            const std::string raw = bytes == 4
+                                        ? std::format("MemLoad(a + {}u)", at)
+                                        : std::format("((MemLoad(a + {0}u) >> (((uint(a) + {0}u) & 3u) * 8u)) & {1}u)",
+                                                      at, (1U << format->Bits) - 1);
+            Line(std::format("uint r{} = ({}) ? {} : 0u;", component, inRange, raw));
+            value = ConvertComponent(*format, std::format("r{}", component));
+        }
+        else
+        {
+            const std::string_view one = integer ? "1u" : "0x3F800000u";
+            value = component == 3 ? one : "0u";
+        }
+        WriteVector(vdata + component, value);
+    }
+    Line("}");
+}
+
 [[gsl::suppress("type.1")]] void Translator::EmitGlobal(const Decoded& decoded)
 {
     const std::string_view name = decoded.Name;
@@ -2481,11 +2635,14 @@ std::optional<uint32_t> Translator::Emit(const Decoded& decoded, uint32_t next)
     case Rdna2Encoding::Mubuf:
         EmitMubuf(decoded);
         return std::nullopt;
+    case Rdna2Encoding::Mtbuf:
+        EmitMtbuf(decoded);
+        return std::nullopt;
     case Rdna2Encoding::FlatGlobal:
         EmitGlobal(decoded);
         return std::nullopt;
     default:
-        // Images, typed buffers, flat and scratch.
+        // Images, flat and scratch.
         Unsupported(decoded.Name);
         return std::nullopt;
     }

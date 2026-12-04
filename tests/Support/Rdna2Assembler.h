@@ -146,6 +146,14 @@ public:
                         (indexed ? 1U << 13 : 1U << 12) | offset,
                     vaddr | (vdata << 8) | ((resource / 4) << 16) | (0x80U << 24)});
     }
+    // tbuffer_*: as buffer_* with an index, the element's format (BUF_FMT) given in the instruction.
+    Program& Mtbuf(std::string_view name, uint32_t vdata, uint32_t vaddr, uint32_t resource, uint32_t format,
+                   uint32_t offset)
+    {
+        const uint32_t op = Op(Rdna2Encoding::Mtbuf, name);
+        return Raw({0xE800'0000U | (format << 19) | ((op & 7U) << 16) | (1U << 13) | offset,
+                    vaddr | (vdata << 8) | ((resource / 4) << 16) | (((op >> 3) & 1U) << 21) | (0x80U << 24)});
+    }
     // global_*: s[saddr..saddr + 1] plus v[vaddr] plus `offset`.
     Program& Global(std::string_view name, uint32_t vdst, uint32_t vaddr, uint32_t data, uint32_t saddr,
                     uint32_t offset = 0)
