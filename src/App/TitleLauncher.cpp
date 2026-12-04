@@ -487,7 +487,7 @@ LaunchResult RunTitleFolder(const LaunchOptions& options, Logger& logger)
     if (options.Start)
     {
         overlay.emplace(options.ShowPerformance);
-        logger.Info("Launch: Shift+F1 shows or hides the performance overlay");
+        logger.Info("Launch: Shift+F1 toggles the performance overlay");
     }
     CrashReportingScope crashes(logger, session->Stubs);
     const TimerResolutionScope timer;

@@ -30,11 +30,10 @@ bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* s
 // Frames of console titles OpenEra has presented to their windows so far, in this process.
 [[nodiscard]] uint64_t PresentedFrames() noexcept;
 
-// Console presents the title has made so far, whether or not they showed anything.
+// Console presents so far, shown or not.
 [[nodiscard]] uint64_t ConsolePresents() noexcept;
 
-// Milliseconds between the title's console presents since the last call, oldest first (at most the latest
-// kKeptFrameTimes).
+// Milliseconds between console presents since the last call, oldest first.
 constexpr size_t kKeptFrameTimes = 4096;
 [[nodiscard]] std::vector<double> TakeFrameTimes();
 } // namespace OpenEra::Graphics

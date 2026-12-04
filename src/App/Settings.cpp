@@ -70,8 +70,7 @@ std::vector<Core::SettingDefinition> LauncherSettings()
         {.Key = std::string(Setting::kPerformanceOverlay),
          .Type = SettingType::Bool,
          .Default = false,
-         .Description = "Show the performance overlay (frame rate and times, CPU, GPU and memory use) when a title "
-                        "starts. Shift+F1 shows or hides it either way.",
+         .Description = "Show the performance overlay at start. Shift+F1 toggles it.",
          .Choices = {}},
     };
 }

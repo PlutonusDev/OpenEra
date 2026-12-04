@@ -4838,7 +4838,7 @@ std::atomic<uint64_t>& Presented() noexcept
     return presented;
 }
 
-// The times between the title's console presents, for the performance overlay.
+// Console present times, for the performance overlay.
 struct FrameClock
 {
     std::mutex Lock;

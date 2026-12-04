@@ -53,7 +53,7 @@ constexpr double kSummaryMs = 5'000;
 constexpr size_t kGraphFrames = 120;
 constexpr size_t kTopThreads = 4;
 constexpr BYTE kOpacity = 230;
-// The GPU engine counters are opened again while they show nothing of this process.
+// Reopen the GPU counters while they show nothing of this process.
 constexpr auto kReopenEvery = std::chrono::seconds(5);
 // Frame times the graph's height covers, at least.
 constexpr double kGraphFloorMs = 50;
@@ -196,7 +196,7 @@ std::vector<ThreadTimes> SampleThreads(DWORD process, DWORD skip)
     return threads;
 }
 
-// The "GPU Engine" performance counters, read through PDH: they cover every GPU vendor's WDDM driver.
+// The WDDM "GPU Engine" counters, through PDH.
 class GpuEngines
 {
 public:
@@ -408,7 +408,7 @@ struct PerformanceOverlay::State
         }
     }
 
-    // Shift+F1, while one of this process's windows is in front, shows or hides the overlay.
+    // Shift+F1 while one of this process's windows is in front.
     void PollToggle() noexcept
     {
         DWORD process = 0;
@@ -426,7 +426,6 @@ struct PerformanceOverlay::State
         KeyDown = down;
     }
 
-    // Counters start over when the overlay shows, so its first readings cover only the time it's been shown.
     [[gsl::suppress("f.6")]] void Restart() noexcept
     {
         try
@@ -511,8 +510,8 @@ struct PerformanceOverlay::State
         if (summary.Frames == 0)
         {
             lines.push_back({.Text = L"FPS    -", .Colour = kForeground});
-            lines.push_back({.Text = Graphics::ConsolePresents() == 0 ? L"Frame  no console presents yet" : L"Frame  -",
-                             .Colour = kMuted});
+            lines.push_back(
+                {.Text = Graphics::ConsolePresents() == 0 ? L"Frame  no presents" : L"Frame  -", .Colour = kMuted});
         }
         else
         {
@@ -524,8 +523,8 @@ struct PerformanceOverlay::State
                  .Colour = kMuted});
         }
         lines.push_back({.Text = {}, .Colour = kForeground}); // The graph goes here.
-        lines.push_back({.Text = Now.Cpu ? std::format(L"CPU    {:5.1f}%  of {} threads", *Now.Cpu, Now.Processors)
-                                         : std::format(L"CPU    -       of {} threads", Now.Processors),
+        lines.push_back({.Text = Now.Cpu ? std::format(L"CPU    {:5.1f}%  {} threads", *Now.Cpu, Now.Processors)
+                                         : std::format(L"CPU    -       {} threads", Now.Processors),
                          .Colour = kForeground});
         for (const auto& thread : Now.Threads)
         {
@@ -543,18 +542,18 @@ struct PerformanceOverlay::State
                          .Colour = kForeground});
         if (Now.Video)
         {
-            lines.push_back({.Text = std::format(L"VRAM   {} of {} budget", FormatBytes(Now.Video->CurrentUsage),
+            lines.push_back({.Text = std::format(L"VRAM   {} / {}", FormatBytes(Now.Video->CurrentUsage),
                                                  FormatBytes(Now.Video->Budget)),
                              .Colour = Now.Video->CurrentUsage > Now.Video->Budget ? kStall : kMuted});
         }
-        lines.push_back({.Text = std::format(L"RAM    {} working set, {} private", FormatBytes(Now.WorkingSet),
-                                             FormatBytes(Now.Private)),
-                         .Colour = kMuted});
+        lines.push_back(
+            {.Text = std::format(L"RAM    {} / {} private", FormatBytes(Now.WorkingSet), FormatBytes(Now.Private)),
+             .Colour = kMuted});
         if (Graphics::ConsolePresents() != 0 && Graphics::PresentedFrames() == 0)
         {
-            lines.push_back({.Text = L"Nothing shown yet: no frame was made presentable", .Colour = kSlow});
+            lines.push_back({.Text = L"No draws", .Colour = kSlow});
         }
-        lines.push_back({.Text = L"Shift+F1 hides", .Colour = kFaint});
+        lines.push_back({.Text = L"Shift+F1", .Colour = kFaint});
         return lines;
     }
 
@@ -596,7 +595,7 @@ struct PerformanceOverlay::State
         return static_cast<int>(48 * Scale());
     }
 
-    // Covers the top-left corner of the title's client area, just above it, and hides while it's minimised.
+    // Top-left of the title's client area; hidden while it's minimised.
     [[gsl::suppress("type.1")]] [[gsl::suppress("f.6")]] void Follow() noexcept
     {
         RECT client{};
@@ -631,8 +630,7 @@ struct PerformanceOverlay::State
                           .top = origin.y + margin,
                           .right = origin.x + margin + std::min(size.cx, client.right - margin),
                           .bottom = origin.y + margin + std::min(size.cy, client.bottom - margin)};
-        // Above the title and any other OpenEra window right over it (the splash, which stays until a frame shows),
-        // unless it's already there.
+        // Above the title and any OpenEra window over it (the splash).
         HWND below = Title;
         for (HWND window = GetWindow(Title, GW_HWNDPREV); window != nullptr && IsOpenEraWindow(window);
              window = GetWindow(window, GW_HWNDPREV))
@@ -822,8 +820,7 @@ struct PerformanceOverlay::State
         {
             return;
         }
-        // Layered to show the title through it, transparent so clicks reach the title, and never activated or on
-        // the taskbar.
+        // Translucent, click-through, never activated.
         Window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kClassName,
                                  L"OpenEra performance", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, this);
         if (Window != nullptr)

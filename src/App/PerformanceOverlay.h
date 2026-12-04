@@ -4,14 +4,7 @@
 
 namespace OpenEra::App
 {
-// A performance overlay in the top-left corner of a running title's window: frame rate, frame times (latest,
-// average, 1% low and a graph of recent frames), the process's CPU use and busiest threads, its GPU use, video
-// memory against the GPU's budget, and its working set. Shift+F1 shows or hides it while the title's window
-// is in front.
-//
-// It's a window of its own above the title's, so it shows whether or not the title's presents reach the
-// screen, on any GPU. Frame times come from the title's console presents. Runs on its own thread, and only
-// samples while shown; destroying it closes the overlay at once.
+// Frame times, CPU, GPU and memory over the title's window, in a window of its own. Shift+F1 toggles it.
 class PerformanceOverlay
 {
 public:
