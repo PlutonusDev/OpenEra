@@ -39,6 +39,7 @@ add_executable(OpenEraTests
     LoggerTests.cpp
     ModuleManagerTests.cpp
     PeReaderTests.cpp
+    PerformanceStatsTests.cpp
     PhysicalMemoryTests.cpp
     RangeAllocatorTests.cpp
     Rdna2TranslatorTests.cpp

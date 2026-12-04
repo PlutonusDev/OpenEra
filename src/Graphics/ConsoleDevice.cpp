@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -214,8 +215,8 @@ private:
     std::vector<DescriptorRange> m_ranges;
 };
 
-// Logs why the desktop device was removed, once. A fence reads UINT64_MAX once it is.
-void ReportRemoval(ID3D12Fence& fence) noexcept
+// Logs why the desktop device was removed, once.
+void ReportRemoval(ID3D12Device& device) noexcept
 {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true))
@@ -224,17 +225,23 @@ void ReportRemoval(ID3D12Fence& fence) noexcept
     }
     try
     {
-        ComPtr<ID3D12Device> device;
-        if (SUCCEEDED(fence.GetDevice(IID_PPV_ARGS(&device))))
+        for (const auto& line : DescribeRemoval(device))
         {
-            for (const auto& line : DescribeRemoval(*device.Get()))
-            {
-                Core::DefaultLogger().Error("Graphics: {}", line);
-            }
+            Core::DefaultLogger().Error("Graphics: {}", line);
         }
     }
     catch (...) // NOLINT(bugprone-empty-catch): reporting is best effort.
     {
+    }
+}
+
+// A fence reads UINT64_MAX once the device is removed.
+[[gsl::suppress("f.6")]] void ReportRemoval(ID3D12Fence& fence) noexcept
+{
+    ComPtr<ID3D12Device> device;
+    if (SUCCEEDED(fence.GetDevice(IID_PPV_ARGS(&device))))
+    {
+        ReportRemoval(*device.Get());
     }
 }
 
@@ -1356,6 +1363,13 @@ HRESULT CreateChild(Kind kind, REFIID riid, void** out, std::string_view method,
             {
                 Record(std::format("{} {:#x}", method, std::bit_cast<uint32_t>(result)),
                        "the desktop device refused it");
+                if (result == DXGI_ERROR_DEVICE_REMOVED)
+                {
+                    if (const auto device = UnifiedMemory::Instance().Device())
+                    {
+                        ReportRemoval(*device.Get());
+                    }
+                }
                 return FromHresult(result);
             }
             *out = Wrap(kind, std::move(desktop));
@@ -1834,7 +1848,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreatePlacedResourceX(const StandIn* self, D3D12
         {
             const auto desktopClear = DesktopClear(clear);
             const HRESULT result = UnifiedMemory::Instance().CreatePlacedResource(
-                address, WithDesktopFormat(*desc), state, Pointer(desktopClear), placed, offset);
+                address, WithoutUnsupportedUses(WithDesktopFormat(*desc), "device::CreatePlacedResourceX"), state,
+                Pointer(desktopClear), placed, offset);
             if (FAILED(result))
             {
                 try
@@ -1882,7 +1897,8 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
         Record("device::slot133", "no desktop device, or no description");
         return E_NOTIMPL;
     }
-    const D3D12_RESOURCE_DESC desc = DesktopDescription(*desc1, "device::CreateResourceAtAddress");
+    const D3D12_RESOURCE_DESC desc = WithoutUnsupportedUses(
+        DesktopDescription(*desc1, "device::CreateResourceAtAddress"), "device::CreateResourceAtAddress");
     if (UnifiedMemory::Instance().Translate(address))
     {
         const HRESULT placed =
@@ -1978,6 +1994,19 @@ HRESULT STDMETHODCALLTYPE DeviceCreateResourceAtAddress(const StandIn* self, D3D
     return title != 0 ? title : heap->GetCPUDescriptorHandleForHeapStart().ptr;
 }
 
+// Whether `resource` was made with `use`. A use the desktop couldn't give it was dropped when it was made
+// (WithoutUnsupportedUses), and a view for that use would remove the device, so it isn't made.
+[[gsl::suppress("f.6")]] bool MadeFor(ID3D12Resource* resource, D3D12_RESOURCE_FLAGS use,
+                                      std::string_view method) noexcept
+{
+    if (resource == nullptr || (resource->GetDesc().Flags & use) != 0)
+    {
+        return true;
+    }
+    Record(method, "of a resource made without that use on the desktop; not made");
+    return false;
+}
+
 // device slot 20: CreateRenderTargetView. Observed as (back buffer stand-in, null, handle), twice,
 // with handles one RTV increment apart: the desktop slot.
 [[gsl::suppress("f.6")]] void STDMETHODCALLTYPE
@@ -1985,7 +2014,10 @@ DeviceCreateRenderTargetView(const StandIn* self, void* resource, const D3D12_RE
                              D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
     const auto desktop = DesktopHandle(handle, "device::CreateRenderTargetView");
-    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
+    if (auto* const device = InnerAs<ID3D12Device>(self);
+        device != nullptr && desktop &&
+        MadeFor(Unwrap<ID3D12Resource>(resource), D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                "device::CreateRenderTargetView"))
     {
         auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
         if (view)
@@ -2827,7 +2859,10 @@ DeviceCreateDepthStencilView(const StandIn* self, void* resource, const D3D12_DE
                              D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
     const auto desktop = DesktopHandle(handle, "device::CreateDepthStencilView");
-    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
+    if (auto* const device = InnerAs<ID3D12Device>(self);
+        device != nullptr && desktop &&
+        MadeFor(Unwrap<ID3D12Resource>(resource), D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                "device::CreateDepthStencilView"))
     {
         auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
         if (view)
@@ -3500,7 +3535,10 @@ constexpr bool IsShaderSubobject(uint32_t type) noexcept
     D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept
 {
     const auto desktop = DesktopHandle(handle, "device::CreateUnorderedAccessView");
-    if (auto* const device = InnerAs<ID3D12Device>(self); device != nullptr && desktop)
+    if (auto* const device = InnerAs<ID3D12Device>(self);
+        device != nullptr && desktop &&
+        MadeFor(Unwrap<ID3D12Resource>(resource), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                "device::CreateUnorderedAccessView"))
     {
         auto view = desc == nullptr ? std::nullopt : std::optional(*desc);
         if (view)
@@ -4916,6 +4954,44 @@ std::atomic<uint64_t>& Presented() noexcept
     return presented;
 }
 
+// Console present times, for the performance overlay.
+struct FrameClock
+{
+    std::mutex Lock;
+    std::optional<std::chrono::steady_clock::time_point> Last;
+    std::vector<double> Times;
+    std::atomic<uint64_t> Presents{0};
+};
+
+FrameClock& Frames() noexcept
+{
+    static FrameClock clock;
+    return clock;
+}
+
+void NoteConsolePresent() noexcept
+{
+    auto& clock = Frames();
+    clock.Presents.fetch_add(1);
+    const auto now = std::chrono::steady_clock::now();
+    try
+    {
+        const std::scoped_lock lock(clock.Lock);
+        if (clock.Last)
+        {
+            if (clock.Times.size() >= kKeptFrameTimes)
+            {
+                clock.Times.erase(clock.Times.begin());
+            }
+            clock.Times.push_back(std::chrono::duration<double, std::milli>(now - *clock.Last).count());
+        }
+        clock.Last = now;
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): timing is best effort.
+    {
+    }
+}
+
 // The title's main window: a visible top-level window of this process that isn't one of OpenEra's own (its log
 // window and splash).
 HWND TitleWindow() noexcept
@@ -5077,6 +5153,7 @@ HRESULT STDMETHODCALLTYPE QueuePresent(StandIn* self, uint64_t first, uint64_t s
         "queue::present",
         [&]() -> Kernel::HResult
         {
+            NoteConsolePresent();
             Record("queue::slot032 present",
                    std::format("console present; arguments {}, {}, {}, {}, {}", Describe(first), Describe(second),
                                Describe(third), Describe(fourth), Describe(fifth)));
@@ -5252,6 +5329,18 @@ template <auto Create>
 uint64_t PresentedFrames() noexcept
 {
     return Presented().load();
+}
+
+uint64_t ConsolePresents() noexcept
+{
+    return Frames().Presents.load();
+}
+
+std::vector<double> TakeFrameTimes()
+{
+    auto& clock = Frames();
+    const std::scoped_lock lock(clock.Lock);
+    return std::exchange(clock.Times, {});
 }
 
 bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* stubs)
