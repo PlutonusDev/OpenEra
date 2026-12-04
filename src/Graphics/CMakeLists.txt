@@ -20,8 +20,12 @@ add_library(OpenEraGraphics STATIC
     Rdna2Translator.cpp
     ShaderCompiler.h
     ShaderCompiler.cpp
+    ShaderMemory.h
+    ShaderMemory.cpp
     ConsoleDevice.h
     ConsoleDevice.cpp
+    ConsoleFormats.h
+    ConsoleFormats.cpp
     ShaderCache.h
     ShaderCache.cpp
     ShaderTranslator.h
@@ -32,6 +36,8 @@ add_library(OpenEraGraphics STATIC
     TextureLayout.cpp
     GpuAddressMap.h
     GpuAddressMap.cpp
+    UserData.h
+    UserData.cpp
     UnifiedMemory.h
     UnifiedMemory.cpp)
 add_library(OpenEra::Graphics ALIAS OpenEraGraphics)

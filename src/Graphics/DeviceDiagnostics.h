@@ -14,6 +14,8 @@ namespace OpenEra::Graphics
 
 // Turns on what's asked for. Call before creating the device.
 void EnableDiagnostics() noexcept;
+// Whether the removal data is asked for, so work can be marked for its breadcrumbs.
+[[nodiscard]] bool RemovalDataEnabled() noexcept;
 // Logs the debug layer's messages from `device`, if it's on.
 void WatchMessages(ID3D12Device& device) noexcept;
 

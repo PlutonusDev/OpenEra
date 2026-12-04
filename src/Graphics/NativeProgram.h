@@ -39,7 +39,27 @@ struct CompressedProgramHeader
     uint32_t Reserved1;
 };
 static_assert(sizeof(CompressedProgramHeader) == 24);
+
+// Where a shader's user SGPRs come from, one entry per resource or constant block it uses: the table an FSSM
+// block gives after its code (observed in shipped titles).
+struct UserDataEntry
+{
+    uint32_t Kind;     // UserDataKind.
+    uint32_t Offset;   // Within the parameter (observed in 8-byte steps).
+    uint32_t Count;    // Dwords, for root constants and descriptors.
+    uint32_t Register; // The resource's shader register (500 and up: root constants).
+    uint32_t Location; // The root parameter in bits 8-15, the first SGPR in bits 0-7.
+};
+static_assert(sizeof(UserDataEntry) == 20);
 #pragma pack(pop)
+
+// The width of UserDataEntry::Kind, so unknown kinds read as themselves.
+enum class UserDataKind : uint32_t // NOLINT(performance-enum-size)
+{
+    RootConstants = 0,   // Count dwords of the parameter's constants.
+    RootDescriptor = 1,  // The parameter's 64-bit GPU address.
+    TableDescriptor = 3, // The low 32 bits of the descriptor table's GPU address.
+};
 
 inline constexpr uint32_t kCompressedProgramKind = 13;
 
@@ -48,6 +68,8 @@ struct NativeProgram
     uint32_t ProgramVersion = 0;           // The program header's: shader kind and model.
     std::vector<uint32_t> Code;            // RDNA2 machine code.
     std::array<uint32_t, 3> ThreadGroup{}; // Compute shaders' [numthreads], from the FSSM block.
+    uint32_t ComputeResources = 0;         // Compute shaders' COMPUTE_PGM_RSRC2: user SGPRs, group IDs.
+    std::vector<UserDataEntry> UserData;
 };
 
 // The native GPU code a console shader container carries; nothing if it has none this can read.

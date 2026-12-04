@@ -9,6 +9,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -20,6 +21,7 @@
 #include "Core/Logger.h"
 #include "Graphics/NativeProgram.h"
 #include "Graphics/Rdna2.h"
+#include "Graphics/ShaderCompiler.h"
 #include "Graphics/ShaderTranslator.h"
 
 namespace OpenEra::Graphics
@@ -316,18 +318,10 @@ std::optional<std::vector<std::byte>> ResolveNativeShader(std::span<const std::b
 
 namespace
 {
-// One per processor, as far as free memory allows: compiling a large translated shader takes up to about 1 GiB.
-[[gsl::suppress("type.1")]] unsigned DefaultJobs() noexcept
+// One per processor. CompileHlsl keeps the compiles running at once within free memory.
+unsigned DefaultJobs() noexcept
 {
-    const unsigned processors = std::max(1U, std::thread::hardware_concurrency());
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (GlobalMemoryStatusEx(&memory) == FALSE)
-    {
-        return processors;
-    }
-    constexpr uint64_t kPerJob = uint64_t{1} << 30;
-    return static_cast<unsigned>(std::clamp<uint64_t>(memory.ullAvailPhys / kPerJob, 1, processors));
+    return std::max(1U, std::thread::hardware_concurrency());
 }
 
 // Largest first, so the longest compiles start early rather than leaving one thread busy at the end.
@@ -356,11 +350,25 @@ BakeResult BakeShaders(const ShaderCache& cache, unsigned jobs)
     BakeResult result;
     result.Shaders = paths.size();
     std::mutex lock;
-    std::atomic<size_t> next{0};
+    // Largest first, so the longest compiles start early; the smallest instead while a compile waits for memory,
+    // so the processors stay busy beside the large compiles memory allows.
+    size_t front = 0;
+    size_t back = paths.size();
+    const auto take = [&]() -> std::optional<size_t>
+    {
+        const bool small = CompilesWaitingForMemory();
+        const std::scoped_lock guard(lock);
+        if (front == back)
+        {
+            return std::nullopt;
+        }
+        return small ? --back : front++;
+    };
     const auto work = [&]
     {
-        for (size_t index = next++; index < paths.size(); index = next++)
+        while (const auto next = take())
         {
+            const size_t index = *next;
             const auto container = ReadBytes(paths.at(index));
             const auto hash = container ? HashShader(*container) : std::nullopt;
             if (!hash)

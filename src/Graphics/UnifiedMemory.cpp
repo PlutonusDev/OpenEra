@@ -206,6 +206,10 @@ ID3D12Device* UnifiedMemory::DeviceLocked()
     }
     m_configured = true;
     ID3D12Device& device = *m_device.Get();
+    if (!m_shaderMemory.Attach(device))
+    {
+        Core::LogWarn("Unified memory: no page table for recompiled shaders; they read zeros");
+    }
     D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT addresses{};
     if (SUCCEEDED(
             device.CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &addresses, sizeof(addresses))) &&
@@ -737,6 +741,8 @@ bool UnifiedMemory::MapBlock(const Block& block)
             UnmapBlock(block);
             return false;
         }
+        // Recompiled shaders reach it too, where the page table has room.
+        std::ignore = m_shaderMemory.Map(block.Title + done, chunk, *arena.Backing.at(piece).Get(), within);
         done += chunk;
     }
     return true;
@@ -751,6 +757,7 @@ void UnifiedMemory::UnmapBlock(const Block& block)
         {
             return; // Never mapped (no device yet), or mapped only this far.
         }
+        m_shaderMemory.Unmap(block.Title + done, size);
         done += size;
     }
 }
@@ -953,6 +960,10 @@ void UnifiedMemory::DestroyArena(Arena& arena)
     if (!arena.ByAddress() && !arena.Backing.empty())
     {
         arena.Backing.front()->Unmap(0, nullptr);
+    }
+    for (const auto& buffer : arena.Backing)
+    {
+        m_shaderMemory.Forget(*buffer.Get());
     }
     std::erase_if(m_arenas, [&arena](const std::unique_ptr<Arena>& owned) noexcept { return owned.get() == &arena; });
 }

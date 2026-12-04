@@ -151,15 +151,52 @@ TEST_CASE("Wave64 code is told from wave32", "[graphics][shaders][rdna2]")
     CHECK(Translate(Ended(program), ShaderStage::Compute).Wave64);
 }
 
-TEST_CASE("Memory instructions are recorded as unsupported", "[graphics][shaders][rdna2]")
+TEST_CASE("Scalar, buffer and global memory instructions translate", "[graphics][shaders][rdna2]")
 {
     Program program;
-    program
-        .Raw({0xF400'0000, 0xFA00'0000})  // s_load_dword s0, s[0:1], 0
-        .Raw({0xE030'0000, 0x8000'0100}); // buffer_load_dword v1, v0, s[0:3], 0
+    program.Smem("s_load_dwordx8", 8, 0, 0x40)
+        .Smem("s_load_dwordx16", 16, 2, 0)
+        .Smem("s_buffer_load_dword", 32, 8, 4)
+        .Smem("s_buffer_load_dwordx2", 34, 8, 8)
+        .Sopp("s_waitcnt")
+        .Mubuf("buffer_load_dwordx4", 4, 0, 8, 16)
+        .Mubuf("buffer_load_dwordx3", 4, 0, 8, 0, true)
+        .Mubuf("buffer_load_sbyte", 8, 0, 8, 1)
+        .Mubuf("buffer_load_ushort", 9, 0, 8, 2)
+        .Mubuf("buffer_store_dwordx2", 4, 0, 8, 0)
+        .Mubuf("buffer_store_byte", 4, 0, 8, 3)
+        .Mubuf("buffer_atomic_add", 10, 0, 8, 0, false, true)
+        .Mubuf("buffer_atomic_cmpswap", 10, 0, 8, 0, false, true)
+        .Mubuf("buffer_atomic_smax", 10, 0, 8, 0)
+        .Global("global_load_dwordx2", 12, 0, 0, 0, 0xFFC)
+        .Global("global_load_ubyte", 14, 0, 0, 0)
+        .Global("global_store_short", 0, 0, 14, 0)
+        .Global("global_atomic_umin", 15, 0, 14, 0)
+        .Smem("s_dcache_inv", 0, 0, 0);
+    const auto hlsl = Translate(Ended(program), ShaderStage::Compute);
+    CHECK(hlsl.Source.find("g_memory") != std::string::npos);
+}
+
+TEST_CASE("User SGPRs come from user data and the group ID follows them", "[graphics][shaders][rdna2]")
+{
+    Program program;
+    program.Sop2("s_add_u32", S(0), S(1), S(5)).Sop2("s_add_u32", S(0), S(0), S(6));
+    const auto hlsl = TranslateRdna2(
+        Ended(program), {.Stage = ShaderStage::Compute, .ThreadGroup = {64, 1, 1}, .UserSgprs = 5, .GroupIds = 5});
+    REQUIRE(hlsl);
+    CHECK(hlsl->Source.find("s1 = MemLoad(userData + 4u);") != std::string::npos);
+    CHECK(hlsl->Source.find("s5 = groupId.x;") != std::string::npos);
+    CHECK(hlsl->Source.find("s6 = groupId.z;") != std::string::npos);
+    CHECK(hlsl->Source.find("s5 = MemLoad") == std::string::npos);
+}
+
+TEST_CASE("Typed buffer loads and 64-bit atomics are recorded as unsupported", "[graphics][shaders][rdna2]")
+{
+    Program program;
+    program.Mubuf("buffer_load_format_xyzw", 4, 0, 8, 0).Mubuf("buffer_atomic_add_x2", 4, 0, 8, 0);
     const auto hlsl = TranslateRdna2(Ended(program), {});
     REQUIRE(hlsl);
-    CHECK(hlsl->Unsupported == std::vector<std::string>{"buffer_load_dword", "s_load_dword"});
+    CHECK(hlsl->Unsupported == std::vector<std::string>{"buffer_atomic_add_x2", "buffer_load_format_xyzw"});
 }
 
 TEST_CASE("Code that doesn't decode or end isn't translated", "[graphics][shaders][rdna2]")

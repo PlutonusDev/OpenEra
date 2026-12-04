@@ -18,6 +18,10 @@ struct CompiledShader
 // beside the executable, or from the Windows SDK's redistributables.
 [[nodiscard]] bool ShaderCompilerAvailable() noexcept;
 
-// Compiles HLSL with the DirectX Shader Compiler: entry point "main", the given profile ("ps_6_0", ...).
+// Compiles HLSL with the DirectX Shader Compiler: entry point "main", the given profile ("ps_6_0", ...). Compiles
+// running at once share the memory free when the first started; one waits until its estimated share is free.
 [[nodiscard]] CompiledShader CompileHlsl(std::string_view source, std::string_view profile);
+
+// Whether a compile is waiting for memory, so other work is better started than another large compile.
+[[nodiscard]] bool CompilesWaitingForMemory() noexcept;
 } // namespace OpenEra::Graphics

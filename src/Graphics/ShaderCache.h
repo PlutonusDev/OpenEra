@@ -29,11 +29,11 @@ using ShaderHash = std::array<uint8_t, 32>;
 
 // Where translations are kept. It's renamed whenever the translator's output changes, so older translations
 // are made again rather than used.
-inline constexpr std::string_view kTranslationFolder = "Dxil2";
+inline constexpr std::string_view kTranslationFolder = "Dxil3";
 
 // Translated shaders on disk, one file each, and the native containers runs met that had none, for baking.
 // Nothing is held in memory past a lookup.
-//   <directory>\Dxil2\<hash>.dxil   translated DXIL containers
+//   <directory>\Dxil3\<hash>.dxil   translated DXIL containers
 //   <directory>\Native\<hash>.dxbc  native containers met while running, or found by a scan
 class ShaderCache
 {

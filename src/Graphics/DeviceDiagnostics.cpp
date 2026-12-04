@@ -251,6 +251,12 @@ std::optional<std::string> Setting(const char* name) noexcept
 }
 } // namespace
 
+bool RemovalDataEnabled() noexcept
+{
+    static const bool kEnabled = Setting("OPENERA_DRED").has_value();
+    return kEnabled;
+}
+
 [[gsl::suppress("f.6")]] void EnableDiagnostics() noexcept
 {
     if (Setting("OPENERA_DRED"))

@@ -41,7 +41,7 @@ The tracked functions are the public APIs needed for milestone [M1: Series X|S t
 | Graphics | Desktop DXGI / Direct3D 12 on the preferred GPU (NVIDIA or AMD first, `--gpu` to choose) | ✅ Done | #27 |
 | Graphics | D3D12.x device and COM wrappers | 🟡 In progress | #27, #143 |
 | Graphics | Command list and resource translation | 🟡 In progress | #28, #112, #143 |
-| Graphics | RDNA2 shader recompiler (to DXIL) | 🟡 In progress | #218, #219, #220, #221 |
+| Graphics | RDNA2 shader recompiler (to DXIL) | 🟡 In progress | #219, #220, #221, #228, #229, #230, #232 |
 | Graphics | Console texture layouts | ⚪ Planned | #51, #146 |
 | Graphics | Presentation to a desktop window | 🟡 In progress | #29 |
 | Input | GameInput gamepad mapping | ⚪ Planned | #30 |
@@ -57,7 +57,7 @@ Results are collected through the [compatibility report](https://github.com/Plut
 
 | Title | Platform | Version | Furthest point | Report |
 | :--- | :--- | :--- | :--- | :--- |
-| A retail title | Xbox Series X\|S | — | Streams its startup data and presents frames, still empty: 3,059 of its 3,138 shaders are recompiled, but they don't yet read memory or textures (#218, #219); stops on an engine table entry that was never filled in (#191) | #166 |
+| A retail title | Xbox Series X\|S | — | Streams its startup data and presents frames, still empty: 3,059 of its 3,138 shaders are recompiled and read memory, but not yet textures or typed buffers (#219, #229); stops when the GPU hangs on a draw that follows a clear (#232) | #166 |
 
 ## API matrix
 

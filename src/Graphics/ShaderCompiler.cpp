@@ -1,7 +1,11 @@
 #include "ShaderCompiler.h"
 
+#include <algorithm>
 #include <array>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #include <Windows.h>
 #include <oleauto.h>
@@ -44,7 +48,95 @@ std::wstring Widen(std::string_view text)
 {
     return {text.begin(), text.end()};
 }
+
+// Memory the compiles running at once may take: what was free when the first started, less some for the rest of
+// the system. Each holds an estimate from its source's size while it runs, so many small shaders compile on every
+// processor while the largest wait for room.
+class CompileBudget
+{
+public:
+    static CompileBudget& Instance() noexcept
+    {
+        static CompileBudget budget;
+        return budget;
+    }
+
+    // At most the whole budget, so one larger than it still runs, alone.
+    uint64_t Take(size_t sourceBytes)
+    {
+        constexpr uint64_t kBase = uint64_t{32} << 20;
+        constexpr uint64_t kPerSourceByte = 120; // Observed: about 100 for the largest translations.
+        const uint64_t wanted = std::min(m_total, kBase + (uint64_t{sourceBytes} * kPerSourceByte));
+        std::unique_lock lock(m_mutex);
+        ++m_waiting;
+        m_changed.wait(lock, [&] { return m_free >= wanted; });
+        --m_waiting;
+        m_free -= wanted;
+        return wanted;
+    }
+
+    [[gsl::suppress("f.6")]] bool Waiting() noexcept
+    {
+        const std::scoped_lock lock(m_mutex);
+        return m_waiting != 0;
+    }
+
+    [[gsl::suppress("f.6")]] void Give(uint64_t bytes) noexcept
+    {
+        {
+            const std::scoped_lock lock(m_mutex);
+            m_free += bytes;
+        }
+        m_changed.notify_all();
+    }
+
+private:
+    CompileBudget() noexcept
+        : m_total(Total())
+        , m_free(m_total)
+    {
+    }
+
+    [[gsl::suppress("type.1")]] static uint64_t Total() noexcept
+    {
+        constexpr uint64_t kReserved = uint64_t{1} << 30;
+        constexpr uint64_t kSmallest = uint64_t{512} << 20;
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        const uint64_t available = GlobalMemoryStatusEx(&memory) != FALSE ? memory.ullAvailPhys : 0;
+        return std::max(kSmallest, available > kReserved ? available - kReserved : 0);
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    uint64_t m_total = 0;
+    uint64_t m_free = 0;
+    unsigned m_waiting = 0;
+};
+
+// Holds its share of the budget for one compile.
+class BudgetShare
+{
+public:
+    explicit BudgetShare(size_t sourceBytes)
+        : m_bytes(CompileBudget::Instance().Take(sourceBytes))
+    {
+    }
+    ~BudgetShare() { CompileBudget::Instance().Give(m_bytes); }
+    BudgetShare(const BudgetShare&) = delete;
+    BudgetShare& operator=(const BudgetShare&) = delete;
+    BudgetShare(BudgetShare&&) = delete;
+    BudgetShare& operator=(BudgetShare&&) = delete;
+
+private:
+    uint64_t m_bytes;
+};
 } // namespace
+
+bool CompilesWaitingForMemory() noexcept
+{
+    return CompileBudget::Instance().Waiting();
+}
 
 bool ShaderCompilerAvailable() noexcept
 {
@@ -65,9 +157,14 @@ CompiledShader CompileHlsl(std::string_view source, std::string_view profile)
     }
     const std::wstring target = Widen(profile);
     // -O0: large translated shaders compile several times faster, and the driver optimizes the DXIL anyway.
-    std::array<LPCWSTR, 8> arguments{L"-E", L"main", L"-T", target.c_str(), L"-HV", L"2021", L"-O0", L"-Qstrip_debug"};
+    // HLSL 2018: its ?: and logical operators evaluate both sides, so they compile to selects. 2021's short-circuit
+    // makes each a branch, and a translation has thousands, which take most of the compile time.
+    // No warnings: their analyses of a large translation's one function take longer than the rest of the compile.
+    std::array<LPCWSTR, 9> arguments{L"-E",  L"main",          L"-T",          target.c_str(), L"-HV", L"2018",
+                                     L"-O0", L"-Qstrip_debug", L"-no-warnings"};
     const DxcBuffer buffer{.Ptr = source.data(), .Size = source.size(), .Encoding = DXC_CP_UTF8};
     ComPtr<IDxcResult> result;
+    const BudgetShare share(source.size());
     if (FAILED(compiler->Compile(&buffer, arguments.data(), static_cast<UINT32>(arguments.size()), nullptr,
                                  IID_PPV_ARGS(&result))))
     {
