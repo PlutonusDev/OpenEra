@@ -132,6 +132,36 @@ TEST_CASE("Native code is recompiled to DXIL", "[graphics][shaders]")
     CHECK(std::ranges::any_of(*parts, [](const ContainerPart& part) { return part.FourCc == kDxilPart; }));
 }
 
+TEST_CASE("Native code that came without a container is kept and recompiled like a container's", "[graphics][shaders]")
+{
+    const NativeProgram program{.ProgramVersion = kComputeShaderKind << 16,
+                                .Code = std::vector<uint32_t>(kCode.begin(), kCode.end()),
+                                .ThreadGroup = kThreadGroup,
+                                .ComputeResources = 0x80,
+                                .UserData = {}};
+    const auto bare = WriteBareProgram(program);
+    CHECK(IsBareProgram(bare));
+    CHECK(IsNativeShader(bare));
+    const auto read = ReadNativeProgram(bare);
+    REQUIRE(read);
+    CHECK(read->ProgramVersion == program.ProgramVersion);
+    CHECK(read->Code == program.Code);
+    CHECK(read->ThreadGroup == kThreadGroup);
+    CHECK(read->ComputeResources == 0x80);
+
+    // Cut short, its code no longer matches the size it gives.
+    CHECK_FALSE(ReadNativeProgram(std::span(bare).first(bare.size() - 4)));
+    CHECK_FALSE(IsBareProgram(NativeShader(kCode)));
+
+    const auto translation = TranslateNativeShader(bare);
+    if (!ShaderCompilerAvailable())
+    {
+        SKIP("dxcompiler.dll isn't beside the tests");
+    }
+    INFO(translation.Reason << ": " << translation.Detail);
+    CHECK_FALSE(translation.Dxil.empty());
+}
+
 TEST_CASE("Untranslated native code is decoded and its opcodes counted", "[graphics][shaders]")
 {
     // A compute shader whose thread group size isn't given, and code that doesn't decode.

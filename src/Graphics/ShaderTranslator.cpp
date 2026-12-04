@@ -63,20 +63,16 @@ ShaderTranslation FromNativeCode(std::span<const std::byte> container)
     {
         return Failure("console GPU code with no DXIL beside it doesn't decode");
     }
-    // The program header's shader kind.
-    constexpr uint32_t kPixel = 0;
-    constexpr uint32_t kVertex = 1;
-    constexpr uint32_t kCompute = 5;
     Rdna2TranslateOptions options;
     switch (native->ProgramVersion >> 16)
     {
-    case kPixel:
+    case kPixelShaderKind:
         options.Stage = ShaderStage::Pixel;
         break;
-    case kVertex:
+    case kVertexShaderKind:
         options.Stage = ShaderStage::Vertex;
         break;
-    case kCompute:
+    case kComputeShaderKind:
         options.Stage = ShaderStage::Compute;
         options.ThreadGroup = native->ThreadGroup;
         // COMPUTE_PGM_RSRC2: the user SGPR count in bits 1-5, the group ID components enabled in bits 7-9.
@@ -159,6 +155,10 @@ ShaderTranslation FromNativeCode(std::span<const std::byte> container)
 
 bool IsNativeShader(std::span<const std::byte> container) noexcept
 {
+    if (IsBareProgram(container))
+    {
+        return true;
+    }
     constexpr size_t kHeaderBytes = 0x20;
     constexpr size_t kPartCountOffset = 0x1C;
     constexpr size_t kPartHeaderBytes = 8;
@@ -193,6 +193,6 @@ ShaderTranslation TranslateNativeShader(std::span<const std::byte> container)
     {
         return Failure("not a native console shader");
     }
-    return FromCarriedDxil(container);
+    return IsBareProgram(container) ? FromNativeCode(container) : FromCarriedDxil(container);
 }
 } // namespace OpenEra::Graphics

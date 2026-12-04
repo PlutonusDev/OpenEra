@@ -37,6 +37,39 @@ constexpr size_t kUserDataOffset = 0xE8;
 constexpr size_t kUserDataCount = 0xF8;
 constexpr uint32_t kLargestUserData = 4096;
 
+// WriteBareProgram's header: "OENP", the layout's version, then the program's fields and its code's size.
+#pragma pack(push, 1)
+struct BareProgramHeader
+{
+    uint32_t Magic;
+    uint32_t Version;
+    uint32_t ProgramVersion;
+    std::array<uint32_t, 3> ThreadGroup;
+    uint32_t ComputeResources;
+    uint32_t CodeBytes;
+};
+static_assert(sizeof(BareProgramHeader) == 32);
+#pragma pack(pop)
+constexpr uint32_t kBareMagic = FourCc('O', 'E', 'N', 'P');
+constexpr uint32_t kBareVersion = 1;
+
+std::optional<NativeProgram> ReadBareProgram(std::span<const std::byte> bytes)
+{
+    const auto header = ReadAt<BareProgramHeader>(bytes, 0);
+    if (!header || header->Magic != kBareMagic || header->Version != kBareVersion ||
+        header->CodeBytes % sizeof(uint32_t) != 0 || header->CodeBytes != bytes.size() - sizeof(BareProgramHeader))
+    {
+        return std::nullopt;
+    }
+    NativeProgram native{.ProgramVersion = header->ProgramVersion,
+                         .Code = std::vector<uint32_t>(header->CodeBytes / sizeof(uint32_t)),
+                         .ThreadGroup = header->ThreadGroup,
+                         .ComputeResources = header->ComputeResources,
+                         .UserData = {}};
+    std::memcpy(native.Code.data(), bytes.subspan(sizeof(BareProgramHeader)).data(), header->CodeBytes);
+    return native;
+}
+
 std::optional<std::span<const std::byte>> CompressedProgram(std::span<const std::byte> dxilPart) noexcept
 {
     const auto index = ReadAt<NativeIndexHeader>(dxilPart, sizeof(ProgramHeader));
@@ -62,8 +95,32 @@ std::optional<std::span<const std::byte>> CompressedProgram(std::span<const std:
 }
 } // namespace
 
+bool IsBareProgram(std::span<const std::byte> bytes) noexcept
+{
+    const auto magic = ReadAt<uint32_t>(bytes, 0);
+    return magic && *magic == kBareMagic;
+}
+
+[[gsl::suppress("type.1")]] std::vector<std::byte> WriteBareProgram(const NativeProgram& program)
+{
+    const BareProgramHeader header{.Magic = kBareMagic,
+                                   .Version = kBareVersion,
+                                   .ProgramVersion = program.ProgramVersion,
+                                   .ThreadGroup = program.ThreadGroup,
+                                   .ComputeResources = program.ComputeResources,
+                                   .CodeBytes = static_cast<uint32_t>(program.Code.size() * sizeof(uint32_t))};
+    std::vector<std::byte> bytes(sizeof(header) + header.CodeBytes);
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    std::memcpy(std::span(bytes).subspan(sizeof(header)).data(), program.Code.data(), header.CodeBytes);
+    return bytes;
+}
+
 std::optional<NativeProgram> ReadNativeProgram(std::span<const std::byte> container)
 {
+    if (IsBareProgram(container))
+    {
+        return ReadBareProgram(container);
+    }
     const auto parts = ReadContainer(container);
     if (!parts)
     {

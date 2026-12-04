@@ -151,6 +151,19 @@ TEST_CASE("Wave64 code is told from wave32", "[graphics][shaders][rdna2]")
     CHECK(Translate(Ended(program), ShaderStage::Compute).Wave64);
 }
 
+TEST_CASE("A wave64 mask with no register after its destination is unsupported", "[graphics][shaders][rdna2]")
+{
+    // m0 has no register pair, so a wave64 compare can't write its mask there.
+    constexpr uint32_t kM0 = 124;
+    Program program;
+    program.Sop1("s_and_saveexec_b64", S(0), kVccLo).Vop3("v_cmp_lt_u32", kM0, Int(3), V(0));
+    const auto code = Ended(program);
+    const auto hlsl = TranslateRdna2(code, {.Stage = ShaderStage::Compute, .ThreadGroup = {64, 1, 1}, .UserSgprs = 0});
+    REQUIRE(hlsl);
+    CHECK(hlsl->Wave64);
+    CHECK(hlsl->Unsupported == std::vector<std::string>{"mask destination 124"});
+}
+
 TEST_CASE("Scalar, buffer and global memory instructions translate", "[graphics][shaders][rdna2]")
 {
     Program program;
