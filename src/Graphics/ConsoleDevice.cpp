@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -4874,6 +4875,44 @@ std::atomic<uint64_t>& Presented() noexcept
     return presented;
 }
 
+// Console present times, for the performance overlay.
+struct FrameClock
+{
+    std::mutex Lock;
+    std::optional<std::chrono::steady_clock::time_point> Last;
+    std::vector<double> Times;
+    std::atomic<uint64_t> Presents{0};
+};
+
+FrameClock& Frames() noexcept
+{
+    static FrameClock clock;
+    return clock;
+}
+
+void NoteConsolePresent() noexcept
+{
+    auto& clock = Frames();
+    clock.Presents.fetch_add(1);
+    const auto now = std::chrono::steady_clock::now();
+    try
+    {
+        const std::scoped_lock lock(clock.Lock);
+        if (clock.Last)
+        {
+            if (clock.Times.size() >= kKeptFrameTimes)
+            {
+                clock.Times.erase(clock.Times.begin());
+            }
+            clock.Times.push_back(std::chrono::duration<double, std::milli>(now - *clock.Last).count());
+        }
+        clock.Last = now;
+    }
+    catch (...) // NOLINT(bugprone-empty-catch): timing is best effort.
+    {
+    }
+}
+
 // The title's main window: a visible top-level window of this process that isn't one of OpenEra's own (its log
 // window and splash).
 HWND TitleWindow() noexcept
@@ -5035,6 +5074,7 @@ HRESULT STDMETHODCALLTYPE QueuePresent(StandIn* self, uint64_t first, uint64_t s
         "queue::present",
         [&]() -> Kernel::HResult
         {
+            NoteConsolePresent();
             Record("queue::slot032 present",
                    std::format("console present; arguments {}, {}, {}, {}, {}", Describe(first), Describe(second),
                                Describe(third), Describe(fourth), Describe(fifth)));
@@ -5210,6 +5250,18 @@ template <auto Create>
 uint64_t PresentedFrames() noexcept
 {
     return Presented().load();
+}
+
+uint64_t ConsolePresents() noexcept
+{
+    return Frames().Presents.load();
+}
+
+std::vector<double> TakeFrameTimes()
+{
+    auto& clock = Frames();
+    const std::scoped_lock lock(clock.Lock);
+    return std::exchange(clock.Times, {});
 }
 
 bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* stubs)

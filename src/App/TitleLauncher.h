@@ -60,6 +60,8 @@ struct LaunchOptions
     std::string OpenEraVersion;
     // Show the splash over a console title's window while it starts (see Splash.h).
     bool Splash = false;
+    // Show the performance overlay from the start (Shift+F1 toggles it; see PerformanceOverlay.h).
+    bool ShowPerformance = false;
 };
 
 struct LaunchResult

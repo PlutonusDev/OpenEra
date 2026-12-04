@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace OpenEra::Kernel
 {
@@ -28,4 +29,11 @@ bool AddConsoleDeviceExports(Kernel::ShimModule& module, Kernel::StubRegistry* s
 
 // Frames of console titles OpenEra has presented to their windows so far, in this process.
 [[nodiscard]] uint64_t PresentedFrames() noexcept;
+
+// Console presents so far, shown or not.
+[[nodiscard]] uint64_t ConsolePresents() noexcept;
+
+// Milliseconds between console presents since the last call, oldest first.
+constexpr size_t kKeptFrameTimes = 4096;
+[[nodiscard]] std::vector<double> TakeFrameTimes();
 } // namespace OpenEra::Graphics
