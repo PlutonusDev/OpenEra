@@ -72,6 +72,17 @@ struct NativeProgram
     std::vector<UserDataEntry> UserData;
 };
 
-// The native GPU code a console shader container carries; nothing if it has none this can read.
+// The program header's shader kind, in ProgramVersion's upper 16 bits.
+inline constexpr uint32_t kPixelShaderKind = 0;
+inline constexpr uint32_t kVertexShaderKind = 1;
+inline constexpr uint32_t kComputeShaderKind = 5;
+
+// The native GPU code a console shader container carries, or a bare program's; nothing if it has none this can
+// read.
 [[nodiscard]] std::optional<NativeProgram> ReadNativeProgram(std::span<const std::byte> container);
+
+// A native program that came without a container, as console pipelines made from native code give theirs, written
+// so the shader cache can name, keep and bake it like a container: OpenEra's header, then the code.
+[[nodiscard]] std::vector<std::byte> WriteBareProgram(const NativeProgram& program);
+[[nodiscard]] bool IsBareProgram(std::span<const std::byte> bytes) noexcept;
 } // namespace OpenEra::Graphics

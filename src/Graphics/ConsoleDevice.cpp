@@ -29,6 +29,7 @@
 #include "Graphics/DeviceDiagnostics.h"
 #include "Graphics/DxgiFactory.h"
 #include "Graphics/DxilContainer.h"
+#include "Graphics/NativeProgram.h"
 #include "Graphics/ShaderCache.h"
 #include "Graphics/ShaderTranslator.h"
 #include "Graphics/UnifiedMemory.h"
@@ -2642,6 +2643,48 @@ HRESULT STDMETHODCALLTYPE DeviceCreateGraphicsPipelineState(const StandIn* self,
     return result;
 }
 
+// A compute pipeline from a desktop-shaped description whose shader may be native: recompiled, or a stand-in.
+HRESULT CreateComputePipeline(ID3D12Device& device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, REFIID riid,
+                              void** pipeline, std::string_view method) noexcept
+{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desktop = desc;
+    desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc.pRootSignature);
+    std::vector<std::vector<std::byte>> kept;
+    std::optional<PipelineUserData> userData;
+    std::wstring label;
+    AddToLabel(label, L"cs", desktop.CS);
+    if (!ResolveShader(desktop.CS, kept, &userData, &PipelineUserData::Compute))
+    {
+        return UntranslatedPipeline(riid, pipeline, method);
+    }
+    if (userData)
+    {
+        userData->IsCompute = true;
+    }
+    const HRESULT result = OrUntranslated(
+        riid, pipeline, method, !kept.empty(),
+        CreateChild<ID3D12PipelineState>(
+            Kind::PipelineState, riid, pipeline, method,
+            [&](ComPtr<ID3D12PipelineState>& created)
+            {
+                const HRESULT result = device.CreateComputePipelineState(&desktop, IID_PPV_ARGS(&created));
+                if (FAILED(result))
+                {
+                    uint32_t magic = 0;
+                    if (desktop.CS.pShaderBytecode != nullptr && desktop.CS.BytecodeLength >= sizeof(magic))
+                    {
+                        std::memcpy(&magic, desktop.CS.pShaderBytecode, sizeof(magic));
+                    }
+                    Record(std::format("{} {:#x}", method, std::bit_cast<uint32_t>(result)),
+                           std::format("refused by the desktop device; shader starts {:#010x}, {} bytes", magic,
+                                       desktop.CS.BytecodeLength));
+                }
+                return result;
+            }));
+    KeepUserData(pipeline, result, userData, label);
+    return result;
+}
+
 // device slot 62: the console's CreateComputePipelineState. Observed as (&description, 0, 0, the desktop
 // ID3D12PipelineState IID, out), the description starting like the desktop one: root signature, then
 // the compute shader pointer and size. The two extra arguments are recorded when they aren't zero.
@@ -2667,42 +2710,7 @@ HRESULT STDMETHODCALLTYPE DeviceCreateComputePipelineStateConsole(const StandIn*
         {
         }
     }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desktop = *desc;
-    desktop.pRootSignature = Unwrap<ID3D12RootSignature>(desc->pRootSignature);
-    std::vector<std::vector<std::byte>> kept;
-    std::optional<PipelineUserData> userData;
-    std::wstring label;
-    AddToLabel(label, L"cs", desktop.CS);
-    if (!ResolveShader(desktop.CS, kept, &userData, &PipelineUserData::Compute))
-    {
-        return UntranslatedPipeline(riid, pipeline, "device::CreateComputePipelineState");
-    }
-    if (userData)
-    {
-        userData->IsCompute = true;
-    }
-    const HRESULT result = OrUntranslated(
-        riid, pipeline, "device::CreateComputePipelineState", !kept.empty(),
-        CreateChild<ID3D12PipelineState>(
-            Kind::PipelineState, riid, pipeline, "device::CreateComputePipelineState",
-            [&](ComPtr<ID3D12PipelineState>& created)
-            {
-                const HRESULT result = device->CreateComputePipelineState(&desktop, IID_PPV_ARGS(&created));
-                if (FAILED(result))
-                {
-                    uint32_t magic = 0;
-                    if (desktop.CS.pShaderBytecode != nullptr && desktop.CS.BytecodeLength >= sizeof(magic))
-                    {
-                        std::memcpy(&magic, desktop.CS.pShaderBytecode, sizeof(magic));
-                    }
-                    Record(std::format("device::CreateComputePipelineState {:#x}", std::bit_cast<uint32_t>(result)),
-                           std::format("refused by the desktop device; shader starts {:#010x}, {} bytes", magic,
-                                       desktop.CS.BytecodeLength));
-                }
-                return result;
-            }));
-    KeepUserData(pipeline, result, userData, label);
-    return result;
+    return CreateComputePipeline(*device, *desc, riid, pipeline, "device::CreateComputePipelineState");
 }
 
 // resource slot 8: Map. Observed as (0, null, &out) on the upload buffers: the desktop slot.
@@ -2966,9 +2974,26 @@ struct ConsoleStage
 };
 static_assert(sizeof(ConsoleStage) == 32);
 
+// The 28-byte header a slot 67 description points to, shared by pipelines with the same thread group size and
+// registers. Observed in a retail title: three words not yet understood, the thread group size in 16-bit halves,
+// then the shader's COMPUTE_PGM_RSRC1 and COMPUTE_PGM_RSRC2. The half after z is 0x10 for the 32-thread groups
+// seen, 0 for the others.
+struct ConsoleComputeHeader
+{
+    std::array<uint32_t, 3> Unknown;
+    uint16_t ThreadsX;
+    uint16_t ThreadsY;
+    uint16_t ThreadsZ;
+    uint16_t Flags;
+    uint32_t ProgramResources1;
+    uint32_t ProgramResources2;
+};
+static_assert(sizeof(ConsoleComputeHeader) == 28);
+
 // Device slot 67's description, a compute pipeline from native code. Observed in a retail title with a
-// 28-byte header shared by many pipelines, then a 20-byte shader record and its metadata, which follow one
-// another in the title's packed shader data. The root signature may be null.
+// header (ConsoleComputeHeader), then a 20-byte shader record and its metadata, which follow one another in the
+// title's packed shader data. The metadata's records, which place root arguments in user SGPRs, aren't read
+// yet (#239). The root signature may be null.
 struct ConsoleComputePipelineDesc
 {
     void* RootSignature;
@@ -2979,8 +3004,8 @@ struct ConsoleComputePipelineDesc
 static_assert(sizeof(ConsoleComputePipelineDesc) == 0x48);
 
 // Device slot 57's description, a graphics pipeline from native code: the GPU's register state (0x17c or 0x184
-// bytes observed), the input layout, then seven stage slots. A retail title fills the second slot always and
-// the first sometimes; the rest were empty.
+// bytes observed), the input layout, then seven stage slots. A retail title fills the second slot, its vertex
+// shader, always and the first, its pixel shader, sometimes; the rest were empty.
 struct ConsoleGraphicsPipelineDesc
 {
     void* RootSignature;
@@ -2997,11 +3022,43 @@ bool HasCode(const ConsoleStage& stage) noexcept
     return stage.Code.Address != 0 && stage.Code.Size != 0;
 }
 
+// A block of title memory; empty if it has no address or is larger than `largest`.
+[[gsl::suppress("type.1")]] std::span<const std::byte> TitleBytes(const ConsoleBlock& block, uint64_t largest) noexcept
+{
+    if (block.Address == 0 || block.Size == 0 || block.Size > largest)
+    {
+        return {};
+    }
+    return {std::bit_cast<const std::byte*>(block.Address), static_cast<size_t>(block.Size)};
+}
+
+// A slot 67 description's shader as a bare native program (WriteBareProgram), so it's recompiled and cached as
+// container shaders are; nothing if its header or code can't be read.
+std::optional<std::vector<std::byte>> NativeComputeProgram(const ConsoleComputePipelineDesc& desc)
+{
+    constexpr uint64_t kLargestHeader = 0x100;
+    constexpr uint64_t kLargestCode = 1U << 20;
+    const auto header = TitleBytes(desc.Header, kLargestHeader);
+    const auto code = TitleBytes(desc.Stage.Code, kLargestCode);
+    if (header.size() < sizeof(ConsoleComputeHeader) || code.empty() || code.size() % sizeof(uint32_t) != 0)
+    {
+        return std::nullopt;
+    }
+    ConsoleComputeHeader fields{};
+    std::memcpy(&fields, header.data(), sizeof(fields));
+    NativeProgram program{.ProgramVersion = kComputeShaderKind << 16,
+                          .Code = std::vector<uint32_t>(code.size() / sizeof(uint32_t)),
+                          .ThreadGroup = {fields.ThreadsX, fields.ThreadsY, fields.ThreadsZ},
+                          .ComputeResources = fields.ProgramResources2,
+                          .UserData = {}};
+    std::memcpy(program.Code.data(), code.data(), code.size());
+    return WriteBareProgram(program);
+}
+
 // device slot 67: the console's compute pipeline from native code, (ConsoleComputePipelineDesc, riid, out). The
-// code is the GPU's own and carries no DXIL, so the title gets a stand-in until it can be recompiled (#221).
-HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* /*self*/,
-                                                            const ConsoleComputePipelineDesc* desc, REFIID riid,
-                                                            void** pipeline) noexcept
+// code is recompiled as container shaders are; the title gets a stand-in if it can't be.
+HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* self, const ConsoleComputePipelineDesc* desc,
+                                                            REFIID riid, void** pipeline) noexcept
 {
     constexpr std::string_view kMethod = "device::CreateNativeComputePipeline";
     if (desc == nullptr || !HasCode(desc->Stage))
@@ -3013,11 +3070,31 @@ HRESULT STDMETHODCALLTYPE DeviceCreateNativeComputePipeline(const StandIn* /*sel
         Record(kMethod, "no description, or no code; refused");
         return E_INVALIDARG;
     }
-    return UntranslatedPipeline(riid, pipeline, kMethod);
+    auto* const device = InnerAs<ID3D12Device>(self);
+    try
+    {
+        const auto program = NativeComputeProgram(*desc);
+        if (device == nullptr || !program)
+        {
+            return UntranslatedPipeline(riid, pipeline, kMethod);
+        }
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC compute{
+            .pRootSignature = static_cast<ID3D12RootSignature*>(desc->RootSignature),
+            .CS = {.pShaderBytecode = program->data(), .BytecodeLength = program->size()},
+            .NodeMask = 0,
+            .CachedPSO = {},
+            .Flags = D3D12_PIPELINE_STATE_FLAG_NONE};
+        return CreateComputePipeline(*device, compute, riid, pipeline, kMethod);
+    }
+    catch (...)
+    {
+        return UntranslatedPipeline(riid, pipeline, kMethod);
+    }
 }
 
-// device slot 57: the console's graphics pipeline from native code, (ConsoleGraphicsPipelineDesc, riid, out). As
-// slot 67, the title gets a stand-in until the code can be recompiled (#221).
+// device slot 57: the console's graphics pipeline from native code, (ConsoleGraphicsPipelineDesc, riid, out). The
+// title gets a stand-in: its desktop pipeline needs the render target formats bound when it draws, and its state
+// read from the register values (#221).
 HRESULT STDMETHODCALLTYPE DeviceCreateNativeGraphicsPipeline(const StandIn* /*self*/,
                                                              const ConsoleGraphicsPipelineDesc* desc, REFIID riid,
                                                              void** pipeline) noexcept

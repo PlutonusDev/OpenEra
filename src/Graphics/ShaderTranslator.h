@@ -8,7 +8,8 @@
 namespace OpenEra::Graphics
 {
 // Whether a shader is a native console program: a DXBC container whose DXIL part has "XDAT", the console
-// compiler's index of native GPU code, right after its 24-byte program header where LLVM bitcode would be.
+// compiler's index of native GPU code, right after its 24-byte program header where LLVM bitcode would be; or a
+// bare program (WriteBareProgram).
 // No desktop driver takes these, whatever its GPU.
 [[nodiscard]] bool IsNativeShader(std::span<const std::byte> container) noexcept;
 
