@@ -953,18 +953,20 @@ void Translator::WriteScalar64(uint32_t code, const std::string& value)
 void Translator::WriteMask(uint32_t code, const std::string& condition)
 {
     const auto lo = ScalarName(code);
+    // A wave64 mask fills a register pair.
+    const auto hi = m_wave64 ? ScalarName(code + 1) : lo;
     if (code == kNull)
     {
         return;
     }
-    if (!lo)
+    if (!lo || !hi)
     {
         Unsupported(std::format("mask destination {}", code));
         return;
     }
     if (m_wave64)
     {
-        Line(std::format("{{ uint2 m = Ballot({}); {} = m.x; {} = m.y; }}", condition, *lo, *ScalarName(code + 1)));
+        Line(std::format("{{ uint2 m = Ballot({}); {} = m.x; {} = m.y; }}", condition, *lo, *hi));
     }
     else
     {
