@@ -14,6 +14,7 @@
 
 #include "Graphics/Bitcode.h"
 #include "Graphics/DxilContainer.h"
+#include "Graphics/ShaderCompiler.h"
 #include "Graphics/ShaderTranslator.h"
 
 using namespace OpenEra::Graphics;
@@ -334,4 +335,27 @@ TEST_CASE("Console shaders whose DXIL uses console intrinsics stay untranslated"
     const auto unnamed = TranslateNativeShader(ConsoleShader(Module("dx.op.sample.f32", "", false)));
     CHECK(unnamed.Dxil.empty());
     CHECK(unnamed.Reason.find("can't be read") != std::string::npos);
+}
+
+TEST_CASE("A compiled shader's bindings show the register spaces it uses", "[graphics][shaders]")
+{
+    if (!ShaderCompilerAvailable())
+    {
+        SKIP("the DirectX Shader Compiler isn't here");
+    }
+    const auto memory = CompileHlsl("ByteAddressBuffer pages : register(t0, space100); "
+                                    "Texture2D<float4> image : register(t3, space2); "
+                                    "float4 main() : SV_Target { return image.Load(int3(0, 0, 0)) + "
+                                    "asfloat(pages.Load(0)); }",
+                                    "ps_6_0");
+    INFO(memory.Errors);
+    REQUIRE_FALSE(memory.Dxil.empty());
+    CHECK(BindsRegisterSpace(memory.Dxil, 100));
+    CHECK(BindsRegisterSpace(memory.Dxil, 2));
+    CHECK_FALSE(BindsRegisterSpace(memory.Dxil, 0));
+
+    const auto plain = CompileHlsl("float4 main() : SV_Target { return 1.0f; }", "ps_6_0");
+    REQUIRE_FALSE(plain.Dxil.empty());
+    CHECK_FALSE(BindsRegisterSpace(plain.Dxil, 100));
+    CHECK_FALSE(BindsRegisterSpace({}, 100));
 }

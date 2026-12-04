@@ -107,6 +107,56 @@ std::optional<std::vector<ContainerPart>> ReadContainer(std::span<const std::byt
     return parts;
 }
 
+// PSV0 starts with its runtime information's size and the information, then the resource count and, if there are
+// any, each binding's size and the bindings, each starting with its type, space, and lower and upper registers.
+bool BindsRegisterSpace(std::span<const std::byte> container, uint32_t space) noexcept
+{
+    constexpr uint32_t kValidationPart = FourCc('P', 'S', 'V', '0');
+    constexpr size_t kSpaceOffset = 4;
+    constexpr uint32_t kSmallestBinding = 16;
+    try
+    {
+        const auto parts = ReadContainer(container);
+        if (!parts)
+        {
+            return false;
+        }
+        const auto validation =
+            std::ranges::find_if(*parts, [](const ContainerPart& part) { return part.FourCc == kValidationPart; });
+        if (validation == parts->end())
+        {
+            return false;
+        }
+        const auto data = validation->Data;
+        const auto infoBytes = ReadAt<uint32_t>(data, 0);
+        const size_t resources = sizeof(uint32_t) + infoBytes.value_or(0);
+        const auto count = ReadAt<uint32_t>(data, resources);
+        const auto bindingBytes = ReadAt<uint32_t>(data, resources + sizeof(uint32_t));
+        if (!infoBytes || !count || !bindingBytes || *bindingBytes < kSmallestBinding)
+        {
+            return false;
+        }
+        const size_t first = resources + (2 * sizeof(uint32_t));
+        for (size_t index = 0; index < *count; ++index)
+        {
+            const auto bound = ReadAt<uint32_t>(data, first + (index * *bindingBytes) + kSpaceOffset);
+            if (!bound)
+            {
+                return false;
+            }
+            if (*bound == space)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 std::optional<std::span<const std::byte>> ProgramBitcode(std::span<const std::byte> dxilPart) noexcept
 {
     const auto header = ReadAt<ProgramHeader>(dxilPart, 0);

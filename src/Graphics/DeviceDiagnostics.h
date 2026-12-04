@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <d3d12.h>
@@ -16,6 +17,10 @@ namespace OpenEra::Graphics
 void EnableDiagnostics() noexcept;
 // Whether the removal data is asked for, so work can be marked for its breadcrumbs.
 [[nodiscard]] bool RemovalDataEnabled() noexcept;
+// While the removal data is on: each list's draws and dispatches, in order, as the shaders they ran, so a hung
+// one is named. Forgotten when the list is reset.
+void NoteWork(const void* list, std::wstring_view shaders) noexcept;
+void ForgetWork(const void* list) noexcept;
 // Logs the debug layer's messages from `device`, if it's on.
 void WatchMessages(ID3D12Device& device) noexcept;
 
