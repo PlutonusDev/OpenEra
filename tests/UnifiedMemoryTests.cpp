@@ -467,6 +467,75 @@ TEST_CASE("Console placed resources live at their GPU address", "[graphics][cons
     CHECK(UnifiedMemory::Instance().Free(block, 0, MEM_RELEASE, result));
 }
 
+TEST_CASE("Console resources at an address drop unordered access beside depth", "[graphics][console][memory]")
+{
+    OpenEra::Core::Logger log;
+    OpenEra::Kernel::StubRegistry stubs(log);
+    OpenEra::Kernel::ShimRegistry shims;
+    REQUIRE(OpenEra::Graphics::RegisterGraphicsShims(shims, &stubs));
+    const auto resolved = shims.Resolve("d3d12_xs.dll", "D3D12XboxCreateDevice");
+    REQUIRE(resolved.has_value());
+    using CreateConsoleDevice = HRESULT WINAPI(IUnknown*, const void*, REFIID, void**);
+    void* device = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(OpenEra::Kernel::FromShimProc<CreateConsoleDevice>(resolved->Export->Proc)(
+                nullptr, nullptr, __uuidof(ID3D12Device), &device) == S_OK);
+    if (UnifiedMemory::Instance().Device() == nullptr)
+    {
+        SKIP("no Direct3D 12 device on this machine");
+    }
+    // A cube depth texture the title also writes from shaders, as a retail title makes one, in memory that isn't
+    // GPU-visible: a GPU-only resource stands in, which the desktop only takes without unordered access.
+    D3D12_RESOURCE_DESC1 cube{};
+    cube.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    cube.Width = 64;
+    cube.Height = 64;
+    cube.DepthOrArraySize = 6;
+    cube.MipLevels = 1;
+    cube.Format = DXGI_FORMAT_R16_TYPELESS;
+    cube.SampleDesc.Count = 1;
+    cube.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    constexpr D3D12_GPU_VIRTUAL_ADDRESS kUnmapped = 0x10000;
+
+    using Method = void (*)();
+    const auto* const vtable = *static_cast<Method* const*>(device);
+    using CreateAtAddress = HRESULT STDMETHODCALLTYPE(void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC1*,
+                                                      UINT, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    void* resource = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic): vtable slots
+    REQUIRE(OpenEra::Kernel::FromShimProc<CreateAtAddress>(vtable[133])(device, kUnmapped, &cube, 0, nullptr,
+                                                                        __uuidof(ID3D12Resource), &resource) == S_OK);
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::CreateResourceAtAddress format 53 flags 0x4") == 1);
+
+    // Its unordered access view isn't made: one of a resource without that use would remove the device.
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                              .NumDescriptors = 1,
+                                              .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                                              .NodeMask = 0};
+    void* heap = nullptr; // NOLINT(misc-const-correctness): written by the call.
+    REQUIRE(OpenEra::Kernel::FromShimProc<HRESULT STDMETHODCALLTYPE(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID,
+                                                                    void**)>(vtable[14])(
+                device, &heapDesc, __uuidof(ID3D12DescriptorHeap), &heap) == S_OK);
+    const auto* const heapVtable = *static_cast<Method* const*>(heap);
+    const uint64_t start = OpenEra::Kernel::FromShimProc<uint64_t STDMETHODCALLTYPE(void*)>(heapVtable[9])(heap);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R16_FLOAT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    uav.Texture2DArray.ArraySize = 6;
+    OpenEra::Kernel::FromShimProc<void STDMETHODCALLTYPE(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*,
+                                                         D3D12_CPU_DESCRIPTOR_HANDLE)>(vtable[19])(
+        device, resource, nullptr, &uav, D3D12_CPU_DESCRIPTOR_HANDLE{.ptr = start});
+    CHECK(stubs.GetHitCount(OpenEra::Kernel::StubKind::Win32Import, "d3d12_xs.dll",
+                            "device::CreateUnorderedAccessView") == 1);
+    CHECK(SUCCEEDED(UnifiedMemory::Instance().Device()->GetDeviceRemovedReason()));
+
+    const auto* const resourceVtable = *static_cast<Method* const*>(resource);
+    CHECK(OpenEra::Kernel::FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(heapVtable[2])(heap) == 0);
+    CHECK(OpenEra::Kernel::FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(resourceVtable[2])(resource) == 0);
+    CHECK(OpenEra::Kernel::FromShimProc<ULONG STDMETHODCALLTYPE(void*)>(vtable[2])(device) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+}
+
 TEST_CASE("Aliased desktop resources share an exposed address, and blocks resolve to their buffer",
           "[graphics][memory]")
 {
